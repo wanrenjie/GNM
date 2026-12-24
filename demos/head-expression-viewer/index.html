@@ -22,8 +22,10 @@
       <header class="topbar">
         <div>
           <p class="eyebrow">GNM Head · v4</p>
-          <h1>头部表情演示</h1>
-          <p class="subtitle">拖动旋转头部，滚轮缩放，点击下方按钮切换表情。</p>
+          <h1>头部表情与内侧水印</h1>
+          <p class="subtitle">
+            拖动旋转头部，切换表情。水印写在口腔内侧网格里，外观保持不变。
+          </p>
         </div>
         <div class="status" id="status" data-state="loading">正在加载模型…</div>
       </header>
@@ -33,7 +35,7 @@
         <aside class="hint">左键拖动旋转 · 滚轮缩放 · 右键平移</aside>
       </main>
 
-      <section class="controls" aria-label="表情控制">
+      <section class="controls" aria-label="表情与水印控制">
         <div class="control-row">
           <span class="control-label">表情</span>
           <div class="expression-list" id="expression-list"></div>
@@ -50,6 +52,22 @@
           />
           <span id="intensity-value">100%</span>
           <button type="button" id="reset-view" class="ghost-btn">重置视角</button>
+        </div>
+        <div class="control-row watermark-row">
+          <label class="control-label" for="watermark-text">水印</label>
+          <input
+            id="watermark-text"
+            type="text"
+            maxlength="48"
+            value="GNM-WM-01"
+            spellcheck="false"
+          />
+          <button type="button" id="embed-watermark" class="ghost-btn">嵌入水印</button>
+          <button type="button" id="export-obj" class="ghost-btn">导出 OBJ</button>
+          <button type="button" id="extract-watermark" class="ghost-btn">提取水印</button>
+          <label class="file-btn ghost-btn" for="obj-file">选择 OBJ</label>
+          <input id="obj-file" type="file" accept=".obj,text/plain" hidden />
+          <p class="watermark-result" id="watermark-result" data-state="idle">尚未嵌入。水印写在口腔内侧，不画在脸上。</p>
         </div>
       </section>
     </div>

@@ -1,5 +1,11 @@
 import * as THREE from "three";
 import { OrbitControls } from "./vendor/OrbitControls.js";
+import {
+  embedWatermark,
+  extractWatermark,
+  meshToObj,
+  parseObjVertices,
+} from "./watermark.js";
 
 const MAGIC = "GNMHEAD1";
 const MORPH_MS = 280;
@@ -10,6 +16,12 @@ const expressionList = document.querySelector("#expression-list");
 const intensityInput = document.querySelector("#intensity");
 const intensityValue = document.querySelector("#intensity-value");
 const resetViewButton = document.querySelector("#reset-view");
+const watermarkTextInput = document.querySelector("#watermark-text");
+const embedButton = document.querySelector("#embed-watermark");
+const exportButton = document.querySelector("#export-obj");
+const extractButton = document.querySelector("#extract-watermark");
+const objFileInput = document.querySelector("#obj-file");
+const watermarkResult = document.querySelector("#watermark-result");
 
 const demoState = {
   ready: false,
@@ -18,12 +30,24 @@ const demoState = {
   vertexChecksum: 0,
   vertexCount: 0,
   error: null,
+  watermark: {
+    embeddedText: null,
+    extractedText: null,
+    match: null,
+    source: null,
+    maxMove: 0,
+  },
 };
 window.__gnmDemo = demoState;
 
 function setStatus(text, state) {
   statusEl.textContent = text;
   statusEl.dataset.state = state;
+}
+
+function setWatermarkResult(text, state) {
+  watermarkResult.textContent = text;
+  watermarkResult.dataset.state = state;
 }
 
 function checksum(positions) {
@@ -108,6 +132,15 @@ async function main() {
     }
     return response.json();
   });
+  const carriers = await fetch("./assets/watermark_carriers.json").then((response) => {
+    if (!response.ok) {
+      throw new Error("无法读取水印载体顶点");
+    }
+    return response.json();
+  });
+  if (carriers.vertexCount !== manifest.vertexCount) {
+    throw new Error("水印载体与网格顶点数量不一致");
+  }
   const binary = await fetch(`./assets/${manifest.binary}`).then((response) => {
     if (!response.ok) {
       throw new Error("无法读取头部网格");
@@ -172,6 +205,39 @@ async function main() {
   let morphStart = 0;
   let morphing = false;
   let selected = "neutral";
+  let embeddedText = null;
+  let lastObjText = null;
+  const exportTriangles = new Uint32Array(
+    mesh.opaqueIndices.length + mesh.corneaIndices.length
+  );
+  exportTriangles.set(mesh.opaqueIndices, 0);
+  exportTriangles.set(mesh.corneaIndices, mesh.opaqueIndices.length);
+
+  function applyEmbeddedWatermark() {
+    if (!embeddedText) {
+      return;
+    }
+    const embedded = embedWatermark(current, carriers.indices, embeddedText);
+    current.set(embedded.positions);
+    demoState.watermark.maxMove = embedded.maxMove;
+  }
+
+  function reportExtraction(text, source) {
+    const expected = watermarkTextInput.value.trim();
+    const match = Boolean(embeddedText) && text === embeddedText && text === expected;
+    demoState.watermark.extractedText = text;
+    demoState.watermark.match = match;
+    demoState.watermark.source = source;
+    if (match) {
+      setWatermarkResult(`提取成功：${text}（与嵌入文字一致，来源：${source}）`, "ok");
+    } else {
+      setWatermarkResult(
+        `提取到「${text}」，与当前输入「${expected || "空"}」不一致（来源：${source}）`,
+        "bad"
+      );
+    }
+    return match;
+  }
 
   function applyIntensityTarget() {
     const intensity = Number(intensityInput.value) / 100;
@@ -183,6 +249,10 @@ async function main() {
       mesh.expressions[selected],
       selected === "neutral" ? 0 : intensity
     );
+    if (embeddedText) {
+      const marked = embedWatermark(morphTo, carriers.indices, embeddedText);
+      morphTo.set(marked.positions);
+    }
   }
 
   function commitPositions() {
@@ -238,6 +308,101 @@ async function main() {
     camera.updateProjectionMatrix();
   }
 
+  function embedCurrentText() {
+    const text = watermarkTextInput.value.trim();
+    const embedded = embedWatermark(current, carriers.indices, text);
+    current.set(embedded.positions);
+    embeddedText = text;
+    demoState.watermark.embeddedText = text;
+    demoState.watermark.maxMove = embedded.maxMove;
+    demoState.watermark.extractedText = null;
+    demoState.watermark.match = null;
+    commitPositions();
+    setWatermarkResult(
+      `已写入内侧口腔网格：${text}。最大位移 ${embedded.maxMove.toExponential(2)}，外观保持不变。`,
+      "ok"
+    );
+    return embedded;
+  }
+
+  function exportCurrentObj() {
+    if (morphing) {
+      throw new Error("请等待表情切换完成后再导出");
+    }
+    applyEmbeddedWatermark();
+    commitPositions();
+    lastObjText = meshToObj(
+      current,
+      exportTriangles,
+      `${selected}${embeddedText ? " watermarked" : ""}`
+    );
+    const blob = new Blob([lastObjText], { type: "text/plain" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `gnm-head-${selected}.obj`;
+    link.click();
+    URL.revokeObjectURL(url);
+    setWatermarkResult("已导出当前网格 OBJ，可用「提取水印」读回。", "ok");
+    return lastObjText;
+  }
+
+  function extractFromPositions(positions, source) {
+    const extracted = extractWatermark(positions, carriers.indices);
+    return reportExtraction(extracted.text, source);
+  }
+
+  embedButton.addEventListener("click", () => {
+    try {
+      embedCurrentText();
+    } catch (error) {
+      setWatermarkResult(error.message || String(error), "bad");
+    }
+  });
+  exportButton.addEventListener("click", () => {
+    try {
+      exportCurrentObj();
+    } catch (error) {
+      setWatermarkResult(error.message || String(error), "bad");
+    }
+  });
+  extractButton.addEventListener("click", () => {
+    try {
+      if (lastObjText) {
+        extractFromPositions(parseObjVertices(lastObjText), "导出的 OBJ");
+      } else {
+        extractFromPositions(current, "当前网格");
+      }
+    } catch (error) {
+      demoState.watermark.match = false;
+      setWatermarkResult(error.message || String(error), "bad");
+    }
+  });
+  objFileInput.addEventListener("change", async () => {
+    const file = objFileInput.files && objFileInput.files[0];
+    if (!file) {
+      return;
+    }
+    try {
+      const text = await file.text();
+      lastObjText = text;
+      extractFromPositions(parseObjVertices(text), file.name);
+    } catch (error) {
+      demoState.watermark.match = false;
+      setWatermarkResult(error.message || String(error), "bad");
+    }
+  });
+
+  demoState.embedWatermark = embedCurrentText;
+  demoState.exportObj = exportCurrentObj;
+  demoState.extractWatermark = () => {
+    if (lastObjText) {
+      return extractFromPositions(parseObjVertices(lastObjText), "导出的 OBJ");
+    }
+    return extractFromPositions(current, "当前网格");
+  };
+  demoState.getLastObj = () => lastObjText;
+
   writePositions(opaqueGeometry, current);
   writePositions(corneaGeometry, current);
   commitPositions();
@@ -249,10 +414,11 @@ async function main() {
       const t = Math.min(1, (now - morphStart) / MORPH_MS);
       const eased = t * t * (3 - 2 * t);
       lerpPositions(current, morphFrom, morphTo, eased);
-      commitPositions();
       if (t >= 1) {
+        applyEmbeddedWatermark();
         morphing = false;
       }
+      commitPositions();
     }
     controls.update();
     renderer.render(scene, camera);
