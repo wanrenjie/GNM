@@ -16,6 +16,7 @@ const expressionList = document.querySelector("#expression-list");
 const intensityInput = document.querySelector("#intensity");
 const intensityValue = document.querySelector("#intensity-value");
 const resetViewButton = document.querySelector("#reset-view");
+const cutawayButton = document.querySelector("#toggle-cutaway");
 const watermarkTextInput = document.querySelector("#watermark-text");
 const embedButton = document.querySelector("#embed-watermark");
 const exportButton = document.querySelector("#export-obj");
@@ -37,6 +38,7 @@ const demoState = {
     source: null,
     maxMove: 0,
   },
+  cutaway: false,
 };
 window.__gnmDemo = demoState;
 
@@ -166,12 +168,12 @@ async function main() {
     carriers.triangles,
     (index) => index + mesh.vertexCount
   );
-  const combinedColors = new Uint8Array(mesh.colors.length + carrierPositions.length);
-  combinedColors.set(mesh.colors, 0);
-  for (let i = mesh.colors.length; i < combinedColors.length; i += 3) {
-    combinedColors[i] = 28;
-    combinedColors[i + 1] = 18;
-    combinedColors[i + 2] = 18;
+  const carrierLocalTriangles = Uint32Array.from(carriers.triangles);
+  const carrierColors = new Uint8Array(carrierPositions.length);
+  for (let i = 0; i < carrierColors.length; i += 3) {
+    carrierColors[i] = 28;
+    carrierColors[i + 1] = 18;
+    carrierColors[i + 2] = 18;
   }
   const opaqueIndices = new Uint32Array(
     mesh.opaqueIndices.length + carrierTriangles.length
@@ -216,12 +218,18 @@ async function main() {
   fill.position.set(-0.6, 0.2, 0.3);
   scene.add(fill);
 
-  const opaqueGeometry = makeGeometry(opaqueIndices, combinedColors);
+  const shellGeometry = makeGeometry(mesh.opaqueIndices, mesh.colors);
+  const carrierGeometry = makeGeometry(carrierLocalTriangles, carrierColors);
   const corneaGeometry = makeGeometry(mesh.corneaIndices, mesh.colors);
-  const opaqueMaterial = new THREE.MeshStandardMaterial({
+  const shellMaterial = new THREE.MeshStandardMaterial({
     vertexColors: true,
     roughness: 0.48,
     metalness: 0.02,
+  });
+  const carrierMaterial = new THREE.MeshStandardMaterial({
+    vertexColors: true,
+    roughness: 0.42,
+    metalness: 0.04,
   });
   const corneaMaterial = new THREE.MeshPhysicalMaterial({
     color: 0xffffff,
@@ -232,9 +240,16 @@ async function main() {
     transmission: 0.7,
     thickness: 0.01,
   });
-  const head = new THREE.Mesh(opaqueGeometry, opaqueMaterial);
+  const head = new THREE.Mesh(shellGeometry, shellMaterial);
+  const carrier = new THREE.Mesh(carrierGeometry, carrierMaterial);
   const cornea = new THREE.Mesh(corneaGeometry, corneaMaterial);
-  scene.add(head, cornea);
+  scene.add(head, carrier, cornea);
+
+  const clipPlane = new THREE.Plane(new THREE.Vector3(-1, 0, 0), 0);
+  const carrierCenter = new THREE.Vector3(...carriers.center);
+  const cutawayCamera = new THREE.Vector3(0.34, 0.33, 0.22);
+  let cutawayOpen = false;
+  renderer.localClippingEnabled = true;
 
   const current = new Float32Array(combinedExpressions.neutral);
   const morphFrom = new Float32Array(current);
@@ -293,11 +308,38 @@ async function main() {
   }
 
   function commitPositions() {
-    writePositions(opaqueGeometry, current);
+    writePositions(shellGeometry, current.subarray(0, mesh.vertexCount * 3));
+    writePositions(carrierGeometry, current.subarray(mesh.vertexCount * 3));
     writePositions(corneaGeometry, current);
     demoState.vertexChecksum = checksum(current);
     demoState.expression = selected;
     demoState.vertexCount = carriers.vertexCount;
+  }
+
+  function setCutaway(open) {
+    cutawayOpen = open;
+    demoState.cutaway = open;
+    cutawayButton.setAttribute("aria-pressed", String(open));
+    cutawayButton.textContent = open ? "闭合外壳" : "剖开外壳";
+    const planes = open ? [clipPlane] : [];
+    shellMaterial.clippingPlanes = planes;
+    corneaMaterial.clippingPlanes = planes;
+    shellMaterial.side = open ? THREE.DoubleSide : THREE.FrontSide;
+    shellMaterial.needsUpdate = true;
+    corneaMaterial.needsUpdate = true;
+    if (open) {
+      carrierMaterial.vertexColors = false;
+      carrierMaterial.color.set(0xe0a15a);
+      camera.position.copy(cutawayCamera);
+      controls.target.copy(carrierCenter);
+    } else {
+      carrierMaterial.vertexColors = true;
+      carrierMaterial.color.set(0xffffff);
+      camera.position.copy(defaultCamera);
+      controls.target.copy(lookAt);
+    }
+    carrierMaterial.needsUpdate = true;
+    controls.update();
   }
 
   function startMorph() {
@@ -333,8 +375,12 @@ async function main() {
     startMorph();
   });
   resetViewButton.addEventListener("click", () => {
+    setCutaway(false);
     controls.reset();
     controls.update();
+  });
+  cutawayButton.addEventListener("click", () => {
+    setCutaway(!cutawayOpen);
   });
 
   function resize() {
@@ -439,9 +485,9 @@ async function main() {
     return extractFromPositions(current, "当前网格");
   };
   demoState.getLastObj = () => lastObjText;
+  demoState.setCutaway = setCutaway;
 
-  writePositions(opaqueGeometry, current);
-  writePositions(corneaGeometry, current);
+  setCutaway(false);
   commitPositions();
   demoState.ready = true;
   setStatus("当前表情：中性", "ready");

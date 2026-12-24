@@ -24,7 +24,7 @@
           <p class="eyebrow">GNM Head · v4</p>
           <h1>头部表情与内侧水印</h1>
           <p class="subtitle">
-            拖动旋转头部，切换表情。水印写在颅腔内部载体里，外观保持不变。
+            拖动旋转头部，切换表情。水印写在颅腔内部载体里。默认闭合外观不变，可剖开外壳查看内部。
           </p>
         </div>
         <div class="status" id="status" data-state="loading">正在加载模型…</div>
@@ -52,6 +52,7 @@
           />
           <span id="intensity-value">100%</span>
           <button type="button" id="reset-view" class="ghost-btn">重置视角</button>
+          <button type="button" id="toggle-cutaway" class="ghost-btn" aria-pressed="false">剖开外壳</button>
         </div>
         <div class="control-row watermark-row">
           <label class="control-label" for="watermark-text">水印</label>
