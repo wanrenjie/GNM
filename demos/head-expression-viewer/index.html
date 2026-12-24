@@ -22,9 +22,9 @@
       <header class="topbar">
         <div>
           <p class="eyebrow">GNM Head · v4</p>
-          <h1>头部表情与身份参数水印</h1>
+          <h1>头部表情与约定动作解码</h1>
           <p class="subtitle">
-            拖动旋转头部，切换表情。水印写在 GNM 身份参数里，生成出的头部几何本身带有印记。
+            拖动旋转头部，切换表情。颅内水印已随头部生成。只有按顺序做完约定动作，脑袋才会剖开并解出内容。
           </p>
         </div>
         <div class="status" id="status" data-state="loading">正在加载模型…</div>
@@ -52,6 +52,17 @@
           />
           <span id="intensity-value">100%</span>
           <button type="button" id="reset-view" class="ghost-btn">重置视角</button>
+          <button type="button" id="close-cutaway" class="ghost-btn" hidden>闭合外壳</button>
+        </div>
+        <div class="control-row decoder-row">
+          <span class="control-label">解码</span>
+          <ol class="decoder-steps" id="decoder-steps" aria-label="约定动作顺序">
+            <li data-step="surprise">惊讶</li>
+            <li data-step="wink_left">左眨眼</li>
+            <li data-step="pucker">嘟嘴</li>
+            <li data-step="squint">眯眼</li>
+          </ol>
+          <p class="decoder-status" id="decoder-status" data-state="locked">约定动作尚未完成，脑袋保持闭合，颅内内容读不出来。</p>
         </div>
         <div class="control-row watermark-row">
           <label class="control-label" for="watermark-text">水印</label>
@@ -67,7 +78,7 @@
           <button type="button" id="extract-watermark" class="ghost-btn">提取水印</button>
           <label class="file-btn ghost-btn" for="obj-file">选择 OBJ</label>
           <input id="obj-file" type="file" accept=".obj,text/plain" hidden />
-          <p class="watermark-result" id="watermark-result" data-state="idle">正在从生成网格拟合身份参数…</p>
+          <p class="watermark-result" id="watermark-result" data-state="idle">头部闭合，约定动作未完成，颅内水印读不出来。</p>
         </div>
       </section>
     </div>
