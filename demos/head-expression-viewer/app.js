@@ -1,7 +1,6 @@
 import * as THREE from "three";
 import { OrbitControls } from "./vendor/OrbitControls.js";
 import {
-  embedWatermark,
   extractWatermark,
   meshToObj,
   parseObjVertices,
@@ -18,7 +17,6 @@ const intensityValue = document.querySelector("#intensity-value");
 const resetViewButton = document.querySelector("#reset-view");
 const cutawayButton = document.querySelector("#toggle-cutaway");
 const watermarkTextInput = document.querySelector("#watermark-text");
-const embedButton = document.querySelector("#embed-watermark");
 const exportButton = document.querySelector("#export-obj");
 const extractButton = document.querySelector("#extract-watermark");
 const objFileInput = document.querySelector("#obj-file");
@@ -75,6 +73,12 @@ function parseBinary(buffer, manifest) {
   if (vertexCount !== manifest.vertexCount) {
     throw new Error("清单与网格顶点数量不一致");
   }
+  if (!manifest.watermarkBaked || !manifest.baseVertexCount) {
+    throw new Error("网格不是生成时写入水印的头部");
+  }
+  if (manifest.baseVertexCount >= vertexCount) {
+    throw new Error("生成网格缺少颅腔内载体");
+  }
   if (expressionCount !== manifest.expressions.length) {
     throw new Error("清单与表情数量不一致");
   }
@@ -121,11 +125,33 @@ function writePositions(geometry, positions) {
   geometry.computeVertexNormals();
 }
 
-function appendCarrierPositions(basePositions, carrierPositions) {
-  const combined = new Float32Array(basePositions.length + carrierPositions.length);
-  combined.set(basePositions, 0);
-  combined.set(carrierPositions, basePositions.length);
-  return combined;
+function splitOpaqueTriangles(indices, baseVertexCount) {
+  const shell = [];
+  const carrier = [];
+  for (let i = 0; i < indices.length; i += 3) {
+    const a = indices[i];
+    const b = indices[i + 1];
+    const c = indices[i + 2];
+    if (a < baseVertexCount && b < baseVertexCount && c < baseVertexCount) {
+      shell.push(a, b, c);
+    } else if (
+      a >= baseVertexCount &&
+      b >= baseVertexCount &&
+      c >= baseVertexCount
+    ) {
+      carrier.push(
+        a - baseVertexCount,
+        b - baseVertexCount,
+        c - baseVertexCount
+      );
+    } else {
+      throw new Error("网格三角面跨越了外壳和颅内载体");
+    }
+  }
+  return {
+    shell: Uint32Array.from(shell),
+    carrier: Uint32Array.from(carrier),
+  };
 }
 
 function lerpPositions(out, from, to, t) {
@@ -150,11 +176,12 @@ async function main() {
   });
   if (
     carriers.region !== "cranial_interior" ||
-    carriers.baseVertexCount !== manifest.vertexCount ||
-    !Array.isArray(carriers.positions) ||
+    carriers.baseVertexCount !== manifest.baseVertexCount ||
+    carriers.vertexCount !== manifest.vertexCount ||
+    !carriers.watermarkBaked ||
     !Array.isArray(carriers.triangles)
   ) {
-    throw new Error("水印载体不是颅腔内载体");
+    throw new Error("水印载体不是生成时写入的颅腔内载体");
   }
   const binary = await fetch(`./assets/${manifest.binary}`).then((response) => {
     if (!response.ok) {
@@ -163,30 +190,11 @@ async function main() {
     return response.arrayBuffer();
   });
   const mesh = parseBinary(binary, manifest);
-  const carrierPositions = Float32Array.from(carriers.positions);
-  const carrierTriangles = Uint32Array.from(
-    carriers.triangles,
-    (index) => index + mesh.vertexCount
-  );
-  const carrierLocalTriangles = Uint32Array.from(carriers.triangles);
-  const carrierColors = new Uint8Array(carrierPositions.length);
-  for (let i = 0; i < carrierColors.length; i += 3) {
-    carrierColors[i] = 28;
-    carrierColors[i + 1] = 18;
-    carrierColors[i + 2] = 18;
-  }
-  const opaqueIndices = new Uint32Array(
-    mesh.opaqueIndices.length + carrierTriangles.length
-  );
-  opaqueIndices.set(mesh.opaqueIndices, 0);
-  opaqueIndices.set(carrierTriangles, mesh.opaqueIndices.length);
-  const combinedExpressions = {};
-  for (const expression of manifest.expressions) {
-    combinedExpressions[expression.id] = appendCarrierPositions(
-      mesh.expressions[expression.id],
-      carrierPositions
-    );
-  }
+  const baseVertexCount = manifest.baseVertexCount;
+  const split = splitOpaqueTriangles(mesh.opaqueIndices, baseVertexCount);
+  const shellColors = mesh.colors.subarray(0, baseVertexCount * 3);
+  const carrierColors = mesh.colors.subarray(baseVertexCount * 3);
+  const combinedExpressions = mesh.expressions;
 
   const renderer = new THREE.WebGLRenderer({
     canvas,
@@ -218,8 +226,8 @@ async function main() {
   fill.position.set(-0.6, 0.2, 0.3);
   scene.add(fill);
 
-  const shellGeometry = makeGeometry(mesh.opaqueIndices, mesh.colors);
-  const carrierGeometry = makeGeometry(carrierLocalTriangles, carrierColors);
+  const shellGeometry = makeGeometry(split.shell, shellColors);
+  const carrierGeometry = makeGeometry(split.carrier, carrierColors);
   const corneaGeometry = makeGeometry(mesh.corneaIndices, mesh.colors);
   const shellMaterial = new THREE.MeshStandardMaterial({
     vertexColors: true,
@@ -257,31 +265,23 @@ async function main() {
   let morphStart = 0;
   let morphing = false;
   let selected = "neutral";
-  let embeddedText = null;
+  const bakedText = manifest.watermarkText;
   let lastObjText = null;
   const exportTriangles = new Uint32Array(
-    opaqueIndices.length + mesh.corneaIndices.length
+    mesh.opaqueIndices.length + mesh.corneaIndices.length
   );
-  exportTriangles.set(opaqueIndices, 0);
-  exportTriangles.set(mesh.corneaIndices, opaqueIndices.length);
-
-  function applyEmbeddedWatermark() {
-    if (!embeddedText) {
-      return;
-    }
-    const embedded = embedWatermark(current, carriers.indices, embeddedText);
-    current.set(embedded.positions);
-    demoState.watermark.maxMove = embedded.maxMove;
-  }
+  exportTriangles.set(mesh.opaqueIndices, 0);
+  exportTriangles.set(mesh.corneaIndices, mesh.opaqueIndices.length);
+  watermarkTextInput.value = bakedText;
 
   function reportExtraction(text, source) {
     const expected = watermarkTextInput.value.trim();
-    const match = Boolean(embeddedText) && text === embeddedText && text === expected;
+    const match = text === bakedText && text === expected;
     demoState.watermark.extractedText = text;
     demoState.watermark.match = match;
     demoState.watermark.source = source;
     if (match) {
-      setWatermarkResult(`提取成功：${text}（与嵌入文字一致，来源：${source}）`, "ok");
+      setWatermarkResult(`提取成功：${text}（与生成文字一致，来源：${source}）`, "ok");
     } else {
       setWatermarkResult(
         `提取到「${text}」，与当前输入「${expected || "空"}」不一致（来源：${source}）`,
@@ -301,19 +301,15 @@ async function main() {
       combinedExpressions[selected],
       selected === "neutral" ? 0 : intensity
     );
-    if (embeddedText) {
-      const marked = embedWatermark(morphTo, carriers.indices, embeddedText);
-      morphTo.set(marked.positions);
-    }
   }
 
   function commitPositions() {
-    writePositions(shellGeometry, current.subarray(0, mesh.vertexCount * 3));
-    writePositions(carrierGeometry, current.subarray(mesh.vertexCount * 3));
+    writePositions(shellGeometry, current.subarray(0, baseVertexCount * 3));
+    writePositions(carrierGeometry, current.subarray(baseVertexCount * 3));
     writePositions(corneaGeometry, current);
     demoState.vertexChecksum = checksum(current);
     demoState.expression = selected;
-    demoState.vertexCount = carriers.vertexCount;
+    demoState.vertexCount = manifest.vertexCount;
   }
 
   function setCutaway(open) {
@@ -391,33 +387,15 @@ async function main() {
     camera.updateProjectionMatrix();
   }
 
-  function embedCurrentText() {
-    const text = watermarkTextInput.value.trim();
-    const embedded = embedWatermark(current, carriers.indices, text);
-    current.set(embedded.positions);
-    embeddedText = text;
-    demoState.watermark.embeddedText = text;
-    demoState.watermark.maxMove = embedded.maxMove;
-    demoState.watermark.extractedText = null;
-    demoState.watermark.match = null;
-    commitPositions();
-    setWatermarkResult(
-      `已写入颅腔内载体：${text}。最大位移 ${embedded.maxMove.toExponential(2)}，外观保持不变。`,
-      "ok"
-    );
-    return embedded;
-  }
-
   function exportCurrentObj() {
     if (morphing) {
       throw new Error("请等待表情切换完成后再导出");
     }
-    applyEmbeddedWatermark();
     commitPositions();
     lastObjText = meshToObj(
       current,
       exportTriangles,
-      `${selected}${embeddedText ? " watermarked" : ""}`
+      `${selected} generated watermark`
     );
     const blob = new Blob([lastObjText], { type: "text/plain" });
     const url = URL.createObjectURL(blob);
@@ -435,13 +413,6 @@ async function main() {
     return reportExtraction(extracted.text, source);
   }
 
-  embedButton.addEventListener("click", () => {
-    try {
-      embedCurrentText();
-    } catch (error) {
-      setWatermarkResult(error.message || String(error), "bad");
-    }
-  });
   exportButton.addEventListener("click", () => {
     try {
       exportCurrentObj();
@@ -476,7 +447,6 @@ async function main() {
     }
   });
 
-  demoState.embedWatermark = embedCurrentText;
   demoState.exportObj = exportCurrentObj;
   demoState.extractWatermark = () => {
     if (lastObjText) {
@@ -489,8 +459,15 @@ async function main() {
 
   setCutaway(false);
   commitPositions();
+  demoState.watermark.embeddedText = bakedText;
   demoState.ready = true;
   setStatus("当前表情：中性", "ready");
+  try {
+    extractFromPositions(current, "生成时写入的头部网格");
+  } catch (error) {
+    demoState.watermark.match = false;
+    setWatermarkResult(error.message || String(error), "bad");
+  }
 
   function tick(now) {
     if (morphing) {
@@ -498,7 +475,6 @@ async function main() {
       const eased = t * t * (3 - 2 * t);
       lerpPositions(current, morphFrom, morphTo, eased);
       if (t >= 1) {
-        applyEmbeddedWatermark();
         morphing = false;
       }
       commitPositions();

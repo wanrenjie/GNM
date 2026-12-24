@@ -13,22 +13,29 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Export a cranial interior carrier for the demo mesh watermark.
+"""Export a cranial interior carrier already marked during generation.
 
 GNM Head is a surface mesh: it has outer skin, eyes, teeth and a mouth cavity,
 but no closed inner skull volume. This script builds a small sphere inside the
-cranial cavity, behind the outer shell, and writes it as extra vertices that
-the browser demo appends after the original GNM vertices.
+cranial cavity, embeds the watermark into that sphere, and writes the marked
+carrier so the generated head already contains the watermark.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
 from gnm.shape import gnm_numpy
 import numpy as np
+
+_TOOLS_DIR = Path(__file__).resolve().parent
+if str(_TOOLS_DIR) not in sys.path:
+  sys.path.insert(0, str(_TOOLS_DIR))
+
+from watermark_codec import DEFAULT_WATERMARK_TEXT, embed_watermark, extract_watermark
 
 _CENTER = np.array([0.0, 0.328, 0.012], dtype=np.float64)
 _RADIUS = 0.012
@@ -139,6 +146,11 @@ def main() -> None:
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("--model", type=Path, required=True)
   parser.add_argument(
+      "--watermark-text",
+      default=DEFAULT_WATERMARK_TEXT,
+      help="Text baked into the cranial carrier while the head is generated.",
+  )
+  parser.add_argument(
       "--out",
       type=Path,
       default=Path(__file__).resolve().parents[1]
@@ -168,22 +180,32 @@ def main() -> None:
     raise RuntimeError(f"Interior carrier is too close to the outer skin: {clearance}")
 
   base_count = int(gnm.num_vertices)
-  indices = list(range(base_count, base_count + len(carrier_positions)))
+  indices = np.arange(base_count, base_count + len(carrier_positions))
+  combined = np.zeros((base_count + len(carrier_positions), 3), dtype=np.float32)
+  combined[base_count:] = carrier_positions.astype(np.float32)
+  marked, max_move = embed_watermark(combined, indices, args.watermark_text)
+  recovered = extract_watermark(marked, indices)
+  if recovered != args.watermark_text:
+    raise RuntimeError("Generated cranial carrier did not keep the watermark.")
+  marked_carrier = marked[base_count:]
   payload = {
       "region": "cranial_interior",
       "description": (
-          "Added interior sphere inside the cranial cavity. The original GNM "
-          "Head mesh is a surface, not a hollow solid."
+          "Interior sphere generated with the head. The watermark is written "
+          "into this carrier during export, not after the page loads."
       ),
       "originalMeshHollow": False,
+      "watermarkBaked": True,
+      "watermarkText": args.watermark_text,
+      "watermarkMaxMove": max_move,
       "baseVertexCount": base_count,
-      "vertexCount": base_count + len(carrier_positions),
-      "carrierCount": len(carrier_positions),
+      "vertexCount": base_count + len(marked_carrier),
+      "carrierCount": int(len(marked_carrier)),
       "center": [float(x) for x in _CENTER],
       "radius": _RADIUS,
       "clearance": clearance,
-      "indices": indices,
-      "positions": [float(x) for x in carrier_positions.reshape(-1)],
+      "indices": indices.astype(int).tolist(),
+      "positions": [float(x) for x in marked_carrier.reshape(-1)],
       "triangles": [int(x) for x in local_triangles.reshape(-1)],
   }
   args.out.write_text(
@@ -191,7 +213,8 @@ def main() -> None:
       encoding="utf-8",
   )
   print(
-      f"wrote {args.out} ({len(carrier_positions)} carriers, "
+      f"wrote {args.out} ({len(marked_carrier)} carriers, "
+      f"watermark={args.watermark_text!r}, max_move={max_move:.3e}, "
       f"clearance {clearance:.4f}, hollow={hollow})"
   )
 
