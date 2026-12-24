@@ -1,10 +1,7 @@
 import * as THREE from "three";
 import { OrbitControls } from "./vendor/OrbitControls.js";
-import {
-  extractWatermark,
-  meshToObj,
-  parseObjVertices,
-} from "./watermark.js";
+import { meshToObj, parseObjVertices } from "./watermark.js";
+import { extractShapeWatermark, parseExtractor } from "./shape_extract.js";
 
 const MAGIC = "GNMHEAD1";
 const MORPH_MS = 280;
@@ -15,7 +12,6 @@ const expressionList = document.querySelector("#expression-list");
 const intensityInput = document.querySelector("#intensity");
 const intensityValue = document.querySelector("#intensity-value");
 const resetViewButton = document.querySelector("#reset-view");
-const cutawayButton = document.querySelector("#toggle-cutaway");
 const watermarkTextInput = document.querySelector("#watermark-text");
 const exportButton = document.querySelector("#export-obj");
 const extractButton = document.querySelector("#extract-watermark");
@@ -30,13 +26,13 @@ const demoState = {
   vertexCount: 0,
   error: null,
   watermark: {
+    kind: "identity_parameters",
     embeddedText: null,
     extractedText: null,
     match: null,
     source: null,
-    maxMove: 0,
+    failureReason: null,
   },
-  cutaway: false,
 };
 window.__gnmDemo = demoState;
 
@@ -73,11 +69,8 @@ function parseBinary(buffer, manifest) {
   if (vertexCount !== manifest.vertexCount) {
     throw new Error("清单与网格顶点数量不一致");
   }
-  if (!manifest.watermarkBaked || !manifest.baseVertexCount) {
-    throw new Error("网格不是生成时写入水印的头部");
-  }
-  if (manifest.baseVertexCount >= vertexCount) {
-    throw new Error("生成网格缺少颅腔内载体");
+  if (manifest.watermarkKind !== "identity_parameters") {
+    throw new Error("当前演示需要身份参数水印网格");
   }
   if (expressionCount !== manifest.expressions.length) {
     throw new Error("清单与表情数量不一致");
@@ -119,39 +112,9 @@ function makeGeometry(indices, colors) {
 }
 
 function writePositions(geometry, positions) {
-  const target = geometry.getAttribute("position").array;
-  target.set(positions.length === target.length ? positions : positions.subarray(0, target.length));
+  geometry.getAttribute("position").array.set(positions);
   geometry.getAttribute("position").needsUpdate = true;
   geometry.computeVertexNormals();
-}
-
-function splitOpaqueTriangles(indices, baseVertexCount) {
-  const shell = [];
-  const carrier = [];
-  for (let i = 0; i < indices.length; i += 3) {
-    const a = indices[i];
-    const b = indices[i + 1];
-    const c = indices[i + 2];
-    if (a < baseVertexCount && b < baseVertexCount && c < baseVertexCount) {
-      shell.push(a, b, c);
-    } else if (
-      a >= baseVertexCount &&
-      b >= baseVertexCount &&
-      c >= baseVertexCount
-    ) {
-      carrier.push(
-        a - baseVertexCount,
-        b - baseVertexCount,
-        c - baseVertexCount
-      );
-    } else {
-      throw new Error("网格三角面跨越了外壳和颅内载体");
-    }
-  }
-  return {
-    shell: Uint32Array.from(shell),
-    carrier: Uint32Array.from(carrier),
-  };
 }
 
 function lerpPositions(out, from, to, t) {
@@ -168,33 +131,23 @@ async function main() {
     }
     return response.json();
   });
-  const carriers = await fetch("./assets/watermark_carriers.json").then((response) => {
-    if (!response.ok) {
-      throw new Error("无法读取水印载体顶点");
-    }
-    return response.json();
-  });
-  if (
-    carriers.region !== "cranial_interior" ||
-    carriers.baseVertexCount !== manifest.baseVertexCount ||
-    carriers.vertexCount !== manifest.vertexCount ||
-    !carriers.watermarkBaked ||
-    !Array.isArray(carriers.triangles)
-  ) {
-    throw new Error("水印载体不是生成时写入的颅腔内载体");
-  }
   const binary = await fetch(`./assets/${manifest.binary}`).then((response) => {
     if (!response.ok) {
       throw new Error("无法读取头部网格");
     }
     return response.arrayBuffer();
   });
+  const extractorBuffer = await fetch(`./assets/${manifest.extractor}`).then((response) => {
+    if (!response.ok) {
+      throw new Error("无法读取身份水印提取器");
+    }
+    return response.arrayBuffer();
+  });
   const mesh = parseBinary(binary, manifest);
-  const baseVertexCount = manifest.baseVertexCount;
-  const split = splitOpaqueTriangles(mesh.opaqueIndices, baseVertexCount);
-  const shellColors = mesh.colors.subarray(0, baseVertexCount * 3);
-  const carrierColors = mesh.colors.subarray(baseVertexCount * 3);
-  const combinedExpressions = mesh.expressions;
+  const extractor = parseExtractor(extractorBuffer);
+  if (extractor.expressionCount !== manifest.expressions.length) {
+    throw new Error("提取器与表情数量不一致");
+  }
 
   const renderer = new THREE.WebGLRenderer({
     canvas,
@@ -226,18 +179,12 @@ async function main() {
   fill.position.set(-0.6, 0.2, 0.3);
   scene.add(fill);
 
-  const shellGeometry = makeGeometry(split.shell, shellColors);
-  const carrierGeometry = makeGeometry(split.carrier, carrierColors);
+  const opaqueGeometry = makeGeometry(mesh.opaqueIndices, mesh.colors);
   const corneaGeometry = makeGeometry(mesh.corneaIndices, mesh.colors);
-  const shellMaterial = new THREE.MeshStandardMaterial({
+  const opaqueMaterial = new THREE.MeshStandardMaterial({
     vertexColors: true,
     roughness: 0.48,
     metalness: 0.02,
-  });
-  const carrierMaterial = new THREE.MeshStandardMaterial({
-    vertexColors: true,
-    roughness: 0.42,
-    metalness: 0.04,
   });
   const corneaMaterial = new THREE.MeshPhysicalMaterial({
     color: 0xffffff,
@@ -248,25 +195,18 @@ async function main() {
     transmission: 0.7,
     thickness: 0.01,
   });
-  const head = new THREE.Mesh(shellGeometry, shellMaterial);
-  const carrier = new THREE.Mesh(carrierGeometry, carrierMaterial);
+  const head = new THREE.Mesh(opaqueGeometry, opaqueMaterial);
   const cornea = new THREE.Mesh(corneaGeometry, corneaMaterial);
-  scene.add(head, carrier, cornea);
+  scene.add(head, cornea);
 
-  const clipPlane = new THREE.Plane(new THREE.Vector3(-1, 0, 0), 0);
-  const carrierCenter = new THREE.Vector3(...carriers.center);
-  const cutawayCamera = new THREE.Vector3(0.34, 0.33, 0.22);
-  let cutawayOpen = false;
-  renderer.localClippingEnabled = true;
-
-  const current = new Float32Array(combinedExpressions.neutral);
+  const current = new Float32Array(mesh.expressions.neutral);
   const morphFrom = new Float32Array(current);
   const morphTo = new Float32Array(current);
   let morphStart = 0;
   let morphing = false;
   let selected = "neutral";
-  const bakedText = manifest.watermarkText;
   let lastObjText = null;
+  const bakedText = manifest.watermarkText;
   const exportTriangles = new Uint32Array(
     mesh.opaqueIndices.length + mesh.corneaIndices.length
   );
@@ -274,21 +214,38 @@ async function main() {
   exportTriangles.set(mesh.corneaIndices, mesh.opaqueIndices.length);
   watermarkTextInput.value = bakedText;
 
-  function reportExtraction(text, source) {
+  function expressionIndex(id) {
+    return manifest.expressions.findIndex((item) => item.id === id);
+  }
+
+  function reportExtraction(text, source, extra) {
     const expected = watermarkTextInput.value.trim();
     const match = text === bakedText && text === expected;
     demoState.watermark.extractedText = text;
     demoState.watermark.match = match;
     demoState.watermark.source = source;
+    demoState.watermark.failureReason = match ? null : extra || "提取文字与生成文字不一致";
     if (match) {
-      setWatermarkResult(`提取成功：${text}（与生成文字一致，来源：${source}）`, "ok");
+      setWatermarkResult(
+        `提取成功：${text}（身份参数水印，来源：${source}）`,
+        "ok"
+      );
     } else {
       setWatermarkResult(
-        `提取到「${text}」，与当前输入「${expected || "空"}」不一致（来源：${source}）`,
+        `提取到「${text}」，与生成文字「${expected || "空"}」不一致（来源：${source}）`,
         "bad"
       );
     }
     return match;
+  }
+
+  function reportFailure(error, source) {
+    const reason = error.message || String(error);
+    demoState.watermark.match = false;
+    demoState.watermark.extractedText = null;
+    demoState.watermark.source = source;
+    demoState.watermark.failureReason = reason;
+    setWatermarkResult(`提取失败：${reason}（来源：${source}）`, "bad");
   }
 
   function applyIntensityTarget() {
@@ -297,45 +254,18 @@ async function main() {
     intensityValue.textContent = `${intensityInput.value}%`;
     lerpPositions(
       morphTo,
-      combinedExpressions.neutral,
-      combinedExpressions[selected],
+      mesh.expressions.neutral,
+      mesh.expressions[selected],
       selected === "neutral" ? 0 : intensity
     );
   }
 
   function commitPositions() {
-    writePositions(shellGeometry, current.subarray(0, baseVertexCount * 3));
-    writePositions(carrierGeometry, current.subarray(baseVertexCount * 3));
+    writePositions(opaqueGeometry, current);
     writePositions(corneaGeometry, current);
     demoState.vertexChecksum = checksum(current);
     demoState.expression = selected;
-    demoState.vertexCount = manifest.vertexCount;
-  }
-
-  function setCutaway(open) {
-    cutawayOpen = open;
-    demoState.cutaway = open;
-    cutawayButton.setAttribute("aria-pressed", String(open));
-    cutawayButton.textContent = open ? "闭合外壳" : "剖开外壳";
-    const planes = open ? [clipPlane] : [];
-    shellMaterial.clippingPlanes = planes;
-    corneaMaterial.clippingPlanes = planes;
-    shellMaterial.side = open ? THREE.DoubleSide : THREE.FrontSide;
-    shellMaterial.needsUpdate = true;
-    corneaMaterial.needsUpdate = true;
-    if (open) {
-      carrierMaterial.vertexColors = false;
-      carrierMaterial.color.set(0xe0a15a);
-      camera.position.copy(cutawayCamera);
-      controls.target.copy(carrierCenter);
-    } else {
-      carrierMaterial.vertexColors = true;
-      carrierMaterial.color.set(0xffffff);
-      camera.position.copy(defaultCamera);
-      controls.target.copy(lookAt);
-    }
-    carrierMaterial.needsUpdate = true;
-    controls.update();
+    demoState.vertexCount = mesh.vertexCount;
   }
 
   function startMorph() {
@@ -371,12 +301,8 @@ async function main() {
     startMorph();
   });
   resetViewButton.addEventListener("click", () => {
-    setCutaway(false);
     controls.reset();
     controls.update();
-  });
-  cutawayButton.addEventListener("click", () => {
-    setCutaway(!cutawayOpen);
   });
 
   function resize() {
@@ -395,7 +321,7 @@ async function main() {
     lastObjText = meshToObj(
       current,
       exportTriangles,
-      `${selected} generated watermark`
+      `${selected} identity watermark`
     );
     const blob = new Blob([lastObjText], { type: "text/plain" });
     const url = URL.createObjectURL(blob);
@@ -404,13 +330,17 @@ async function main() {
     link.download = `gnm-head-${selected}.obj`;
     link.click();
     URL.revokeObjectURL(url);
-    setWatermarkResult("已导出当前网格 OBJ，可用「提取水印」读回。", "ok");
+    setWatermarkResult("已导出当前网格 OBJ，可用「提取水印」从身份参数读回。", "ok");
     return lastObjText;
   }
 
-  function extractFromPositions(positions, source) {
-    const extracted = extractWatermark(positions, carriers.indices);
-    return reportExtraction(extracted.text, source);
+  function extractFromPositions(positions, source, expressionId) {
+    const index = expressionId == null ? null : expressionIndex(expressionId);
+    const extracted = extractShapeWatermark(extractor, positions, index);
+    const extra = extracted.recoveredAfterFallback
+      ? "当前表情拟合失败，改用其他表情位移后才读出"
+      : null;
+    return reportExtraction(extracted.text, source, extra);
   }
 
   exportButton.addEventListener("click", () => {
@@ -423,13 +353,12 @@ async function main() {
   extractButton.addEventListener("click", () => {
     try {
       if (lastObjText) {
-        extractFromPositions(parseObjVertices(lastObjText), "导出的 OBJ");
+        extractFromPositions(parseObjVertices(lastObjText), "导出的 OBJ", selected);
       } else {
-        extractFromPositions(current, "当前网格");
+        extractFromPositions(current, "当前生成网格", selected);
       }
     } catch (error) {
-      demoState.watermark.match = false;
-      setWatermarkResult(error.message || String(error), "bad");
+      reportFailure(error, lastObjText ? "导出的 OBJ" : "当前生成网格");
     }
   });
   objFileInput.addEventListener("change", async () => {
@@ -440,33 +369,31 @@ async function main() {
     try {
       const text = await file.text();
       lastObjText = text;
-      extractFromPositions(parseObjVertices(text), file.name);
+      extractFromPositions(parseObjVertices(text), file.name, null);
     } catch (error) {
-      demoState.watermark.match = false;
-      setWatermarkResult(error.message || String(error), "bad");
+      reportFailure(error, file.name);
     }
   });
 
   demoState.exportObj = exportCurrentObj;
   demoState.extractWatermark = () => {
     if (lastObjText) {
-      return extractFromPositions(parseObjVertices(lastObjText), "导出的 OBJ");
+      return extractFromPositions(parseObjVertices(lastObjText), "导出的 OBJ", selected);
     }
-    return extractFromPositions(current, "当前网格");
+    return extractFromPositions(current, "当前生成网格", selected);
   };
   demoState.getLastObj = () => lastObjText;
-  demoState.setCutaway = setCutaway;
 
-  setCutaway(false);
+  writePositions(opaqueGeometry, current);
+  writePositions(corneaGeometry, current);
   commitPositions();
   demoState.watermark.embeddedText = bakedText;
   demoState.ready = true;
   setStatus("当前表情：中性", "ready");
   try {
-    extractFromPositions(current, "生成时写入的头部网格");
+    extractFromPositions(current, "生成时写入身份参数的网格", "neutral");
   } catch (error) {
-    demoState.watermark.match = false;
-    setWatermarkResult(error.message || String(error), "bad");
+    reportFailure(error, "生成时写入身份参数的网格");
   }
 
   function tick(now) {
