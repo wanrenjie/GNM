@@ -1,0 +1,73 @@
+{
+  "model": "GNM Head",
+  "version": "4.0",
+  "variant": "head",
+  "vertexCount": 17821,
+  "opaqueTriangleCount": 33788,
+  "corneaTriangleCount": 1536,
+  "identity": "template (zeros)",
+  "expressionSource": "semantic_sampler.ExpressionSampler samples with a fixed seed; the strongest mesh under a delta cap is kept for each label",
+  "binary": "gnm_head_demo.bin",
+  "bboxMin": [
+    -0.12777356803417206,
+    0.06556179374456406,
+    -0.09221039712429047
+  ],
+  "bboxMax": [
+    0.127635657787323,
+    0.40711015462875366,
+    0.14650166034698486
+  ],
+  "lookAt": [
+    0.0,
+    0.27,
+    0.07
+  ],
+  "cameraPosition": [
+    0.0,
+    0.27,
+    0.58
+  ],
+  "expressions": [
+    {
+      "id": "neutral",
+      "label": "中性",
+      "deltaFromNeutral": 0.0
+    },
+    {
+      "id": "happy",
+      "label": "开心",
+      "deltaFromNeutral": 0.462845
+    },
+    {
+      "id": "surprise",
+      "label": "惊讶",
+      "deltaFromNeutral": 0.712783
+    },
+    {
+      "id": "smile_wide",
+      "label": "大笑",
+      "deltaFromNeutral": 0.460297
+    },
+    {
+      "id": "disgust",
+      "label": "厌恶",
+      "deltaFromNeutral": 0.425128
+    },
+    {
+      "id": "wink_left",
+      "label": "左眨眼",
+      "deltaFromNeutral": 0.378633
+    },
+    {
+      "id": "pucker",
+      "label": "嘟嘴",
+      "deltaFromNeutral": 0.568774
+    },
+    {
+      "id": "squint",
+      "label": "眯眼",
+      "deltaFromNeutral": 0.604477
+    }
+  ]
+}

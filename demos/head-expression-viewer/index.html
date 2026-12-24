@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>GNM 头部表情演示</title>
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%234c90f0'/%3E%3Ccircle cx='16' cy='15' r='8' fill='%23f0d2c0'/%3E%3C/svg%3E"
+    />
+    <link rel="stylesheet" href="./styles.css" />
+    <script type="importmap">
+      {
+        "imports": {
+          "three": "./vendor/three.module.js"
+        }
+      }
+    </script>
+  </head>
+  <body>
+    <div class="app">
+      <header class="topbar">
+        <div>
+          <p class="eyebrow">GNM Head · v4</p>
+          <h1>头部表情演示</h1>
+          <p class="subtitle">拖动旋转头部，滚轮缩放，点击下方按钮切换表情。</p>
+        </div>
+        <div class="status" id="status" data-state="loading">正在加载模型…</div>
+      </header>
+
+      <main class="stage-wrap">
+        <canvas id="viewport" aria-label="可旋转的三维头部"></canvas>
+        <aside class="hint">左键拖动旋转 · 滚轮缩放 · 右键平移</aside>
+      </main>
+
+      <section class="controls" aria-label="表情控制">
+        <div class="control-row">
+          <span class="control-label">表情</span>
+          <div class="expression-list" id="expression-list"></div>
+        </div>
+        <div class="control-row">
+          <label class="control-label" for="intensity">强度</label>
+          <input
+            id="intensity"
+            type="range"
+            min="0"
+            max="100"
+            value="100"
+            disabled
+          />
+          <span id="intensity-value">100%</span>
+          <button type="button" id="reset-view" class="ghost-btn">重置视角</button>
+        </div>
+      </section>
+    </div>
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>
