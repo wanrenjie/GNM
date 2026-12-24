@@ -113,9 +113,17 @@ function makeGeometry(indices, colors) {
 }
 
 function writePositions(geometry, positions) {
-  geometry.getAttribute("position").array.set(positions);
+  const target = geometry.getAttribute("position").array;
+  target.set(positions.length === target.length ? positions : positions.subarray(0, target.length));
   geometry.getAttribute("position").needsUpdate = true;
   geometry.computeVertexNormals();
+}
+
+function appendCarrierPositions(basePositions, carrierPositions) {
+  const combined = new Float32Array(basePositions.length + carrierPositions.length);
+  combined.set(basePositions, 0);
+  combined.set(carrierPositions, basePositions.length);
+  return combined;
 }
 
 function lerpPositions(out, from, to, t) {
@@ -138,8 +146,13 @@ async function main() {
     }
     return response.json();
   });
-  if (carriers.vertexCount !== manifest.vertexCount) {
-    throw new Error("水印载体与网格顶点数量不一致");
+  if (
+    carriers.region !== "cranial_interior" ||
+    carriers.baseVertexCount !== manifest.vertexCount ||
+    !Array.isArray(carriers.positions) ||
+    !Array.isArray(carriers.triangles)
+  ) {
+    throw new Error("水印载体不是颅腔内载体");
   }
   const binary = await fetch(`./assets/${manifest.binary}`).then((response) => {
     if (!response.ok) {
@@ -148,6 +161,30 @@ async function main() {
     return response.arrayBuffer();
   });
   const mesh = parseBinary(binary, manifest);
+  const carrierPositions = Float32Array.from(carriers.positions);
+  const carrierTriangles = Uint32Array.from(
+    carriers.triangles,
+    (index) => index + mesh.vertexCount
+  );
+  const combinedColors = new Uint8Array(mesh.colors.length + carrierPositions.length);
+  combinedColors.set(mesh.colors, 0);
+  for (let i = mesh.colors.length; i < combinedColors.length; i += 3) {
+    combinedColors[i] = 28;
+    combinedColors[i + 1] = 18;
+    combinedColors[i + 2] = 18;
+  }
+  const opaqueIndices = new Uint32Array(
+    mesh.opaqueIndices.length + carrierTriangles.length
+  );
+  opaqueIndices.set(mesh.opaqueIndices, 0);
+  opaqueIndices.set(carrierTriangles, mesh.opaqueIndices.length);
+  const combinedExpressions = {};
+  for (const expression of manifest.expressions) {
+    combinedExpressions[expression.id] = appendCarrierPositions(
+      mesh.expressions[expression.id],
+      carrierPositions
+    );
+  }
 
   const renderer = new THREE.WebGLRenderer({
     canvas,
@@ -179,7 +216,7 @@ async function main() {
   fill.position.set(-0.6, 0.2, 0.3);
   scene.add(fill);
 
-  const opaqueGeometry = makeGeometry(mesh.opaqueIndices, mesh.colors);
+  const opaqueGeometry = makeGeometry(opaqueIndices, combinedColors);
   const corneaGeometry = makeGeometry(mesh.corneaIndices, mesh.colors);
   const opaqueMaterial = new THREE.MeshStandardMaterial({
     vertexColors: true,
@@ -199,7 +236,7 @@ async function main() {
   const cornea = new THREE.Mesh(corneaGeometry, corneaMaterial);
   scene.add(head, cornea);
 
-  const current = new Float32Array(mesh.expressions.neutral);
+  const current = new Float32Array(combinedExpressions.neutral);
   const morphFrom = new Float32Array(current);
   const morphTo = new Float32Array(current);
   let morphStart = 0;
@@ -208,10 +245,10 @@ async function main() {
   let embeddedText = null;
   let lastObjText = null;
   const exportTriangles = new Uint32Array(
-    mesh.opaqueIndices.length + mesh.corneaIndices.length
+    opaqueIndices.length + mesh.corneaIndices.length
   );
-  exportTriangles.set(mesh.opaqueIndices, 0);
-  exportTriangles.set(mesh.corneaIndices, mesh.opaqueIndices.length);
+  exportTriangles.set(opaqueIndices, 0);
+  exportTriangles.set(mesh.corneaIndices, opaqueIndices.length);
 
   function applyEmbeddedWatermark() {
     if (!embeddedText) {
@@ -245,8 +282,8 @@ async function main() {
     intensityValue.textContent = `${intensityInput.value}%`;
     lerpPositions(
       morphTo,
-      mesh.expressions.neutral,
-      mesh.expressions[selected],
+      combinedExpressions.neutral,
+      combinedExpressions[selected],
       selected === "neutral" ? 0 : intensity
     );
     if (embeddedText) {
@@ -260,7 +297,7 @@ async function main() {
     writePositions(corneaGeometry, current);
     demoState.vertexChecksum = checksum(current);
     demoState.expression = selected;
-    demoState.vertexCount = mesh.vertexCount;
+    demoState.vertexCount = carriers.vertexCount;
   }
 
   function startMorph() {
@@ -319,7 +356,7 @@ async function main() {
     demoState.watermark.match = null;
     commitPositions();
     setWatermarkResult(
-      `已写入内侧口腔网格：${text}。最大位移 ${embedded.maxMove.toExponential(2)}，外观保持不变。`,
+      `已写入颅腔内载体：${text}。最大位移 ${embedded.maxMove.toExponential(2)}，外观保持不变。`,
       "ok"
     );
     return embedded;

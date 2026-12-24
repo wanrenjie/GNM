@@ -121,7 +121,11 @@ export function extractWatermark(positions, carrierIndices) {
   const bits = [];
   for (let i = 0; i < maxBits; i += 1) {
     const vertex = carrierIndices[i];
-    bits.push(qimExtract(positions[vertex * 3 + 2], DELTA));
+    const offset = vertex * 3 + 2;
+    if (offset >= positions.length) {
+      throw new Error("网格缺少颅腔内载体顶点");
+    }
+    bits.push(qimExtract(positions[offset], DELTA));
   }
   const bytes = bitsToBytes(bits);
   const text = decodePayload(bytes);
@@ -146,7 +150,7 @@ export function parseObjVertices(objText) {
 
 export function meshToObj(positions, triangleIndices, label) {
   const lines = [
-    "# GNM Head mesh with interior watermark",
+    "# GNM Head mesh with cranial interior watermark",
     `# ${label || "export"}`,
   ];
   for (let i = 0; i < positions.length; i += 3) {
