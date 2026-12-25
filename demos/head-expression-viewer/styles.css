@@ -220,6 +220,31 @@ h1 {
   color: var(--err);
 }
 
+.sophon-status {
+  margin: 0;
+  flex: 1 1 240px;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.sophon-status[data-state="ok"] {
+  color: var(--ok);
+}
+
+.sophon-status[data-state="bad"] {
+  color: var(--err);
+}
+
+#sophon-unfold {
+  width: min(220px, 100%);
+}
+
+#sophon-unfold-value {
+  min-width: 48px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
 .expression-btn,
 .ghost-btn {
   appearance: none;
@@ -244,7 +269,8 @@ h1 {
 
 .expression-btn:disabled,
 .ghost-btn:disabled,
-#intensity:disabled {
+#intensity:disabled,
+#sophon-unfold:disabled {
   opacity: 0.5;
   cursor: not-allowed;
 }

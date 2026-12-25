@@ -1,14 +1,20 @@
 import * as THREE from "three";
 import { OrbitControls } from "./vendor/OrbitControls.js";
+import { createSophon, SOPHON_DECODE_THRESHOLD } from "./sophon.js";
 import {
   extractWatermark,
+  extractWatermarkDetails,
   meshToObj,
   parseObjVertices,
 } from "./watermark.js";
 
 const MAGIC = "GNMHEAD1";
 const MORPH_MS = 280;
+const CUTAWAY_MS = 1100;
+const UNFOLD_MS = 1400;
+const CLIP_START = 0.16;
 const LOCKED_MESSAGE = "动作不符，脑袋保持闭合，颅内内容读不出来。";
+const FOLDED_EXTRACT_MESSAGE = "智子尚未展开，请先展开智子";
 
 const canvas = document.querySelector("#viewport");
 const statusEl = document.querySelector("#status");
@@ -23,6 +29,12 @@ const exportButton = document.querySelector("#export-obj");
 const extractButton = document.querySelector("#extract-watermark");
 const objFileInput = document.querySelector("#obj-file");
 const watermarkResult = document.querySelector("#watermark-result");
+const sophonRow = document.querySelector("#sophon-row");
+const unfoldButton = document.querySelector("#unfold-sophon");
+const foldButton = document.querySelector("#fold-sophon");
+const unfoldSlider = document.querySelector("#sophon-unfold");
+const unfoldValue = document.querySelector("#sophon-unfold-value");
+const sophonStatus = document.querySelector("#sophon-status");
 
 const demoState = {
   ready: false,
@@ -44,6 +56,10 @@ const demoState = {
     reason: null,
   },
   protectionShell: true,
+  sophon: {
+    unfold: 0,
+    unfolded: false,
+  },
 };
 window.__gnmDemo = demoState;
 
@@ -60,6 +76,11 @@ function setWatermarkResult(text, state) {
 function setDecoderStatus(text, state) {
   decoderStatus.textContent = text;
   decoderStatus.dataset.state = state;
+}
+
+function setSophonStatus(text, state) {
+  sophonStatus.textContent = text;
+  sophonStatus.dataset.state = state;
 }
 
 function checksum(positions) {
@@ -172,6 +193,10 @@ function lerpPositions(out, from, to, t) {
   }
 }
 
+function easeInOut(t) {
+  return t * t * (3 - 2 * t);
+}
+
 async function postDecoder(path, body) {
   const response = await fetch(path, {
     method: "POST",
@@ -265,11 +290,9 @@ async function main() {
   const cornea = new THREE.Mesh(corneaGeometry, corneaMaterial);
   scene.add(head, protection, cornea);
 
-  const clipPlane = new THREE.Plane(new THREE.Vector3(-1, 0, 0), 0);
+  const clipPlane = new THREE.Plane(new THREE.Vector3(-1, 0, 0), CLIP_START);
   const shellCenter = new THREE.Vector3(...manifest.shellCenter);
   const cutawayCamera = new THREE.Vector3(0.34, 0.33, 0.22);
-  let cutawayOpen = false;
-  let releasedCarrier = null;
   renderer.localClippingEnabled = true;
 
   const current = new Float32Array(combinedExpressions.neutral);
@@ -281,18 +304,48 @@ async function main() {
   let lastObjText = null;
   let lastExportIncludedCarrier = false;
   let decoderUnlocked = false;
-  let carrierMesh = null;
   let carrierPositions = null;
   let carrierIndices = null;
+  let carrierTriangles = null;
+  let decodedDetails = null;
+  let sophon = null;
+  let cutawayProgress = 0;
+  let cutawayFrom = 0;
+  let cutawayTo = 0;
+  let cutawayStart = 0;
+  let cutawayAnimating = false;
+  let unfoldFrom = 0;
+  let unfoldTo = 0;
+  let unfoldStart = 0;
+  let unfoldAnimating = false;
+  let lastUnfoldValue = 0;
   const closedExportTriangles = new Uint32Array(
     mesh.opaqueIndices.length + mesh.corneaIndices.length
   );
   closedExportTriangles.set(mesh.opaqueIndices, 0);
   closedExportTriangles.set(mesh.corneaIndices, mesh.opaqueIndices.length);
 
+  function hidePlaintext() {
+    watermarkTextInput.value = "";
+    demoState.watermark.extractedText = null;
+    demoState.watermark.match = null;
+    demoState.watermark.source = null;
+    decodedDetails = null;
+    if (sophon) {
+      sophon.setDecodedData(null);
+    }
+  }
+
+  function showPlaintext(details) {
+    watermarkTextInput.value = details.text;
+    demoState.watermark.extractedText = details.text;
+    demoState.watermark.match = true;
+    demoState.watermark.source = "展开后的颅内载体";
+  }
+
   function reportExtraction(text, source) {
     const expected = watermarkTextInput.value.trim();
-    const match = Boolean(releasedCarrier) && text === releasedCarrier.text && text === expected;
+    const match = Boolean(decodedDetails) && text === decodedDetails.text && (!expected || text === expected);
     demoState.watermark.extractedText = text;
     demoState.watermark.match = match;
     demoState.watermark.source = source;
@@ -330,60 +383,151 @@ async function main() {
       : shellEnd;
   }
 
-  function clearCarrier() {
-    if (carrierMesh) {
-      scene.remove(carrierMesh);
-      carrierMesh.geometry.dispose();
-      carrierMesh.material.dispose();
-      carrierMesh = null;
-    }
-    carrierPositions = null;
-    carrierIndices = null;
-    releasedCarrier = null;
-    protection.visible = true;
+  function setSophonControlsEnabled(enabled) {
+    sophonRow.hidden = !enabled;
+    unfoldButton.disabled = !enabled;
+    foldButton.disabled = !enabled;
+    unfoldSlider.disabled = !enabled;
   }
 
-  function installCarrier(carrier, text) {
+  function syncUnfoldUi(value) {
+    const percent = Math.round(value * 100);
+    unfoldSlider.value = String(percent);
+    unfoldValue.textContent = `${percent}%`;
+    demoState.sophon.unfold = value;
+    demoState.sophon.unfolded = value >= SOPHON_DECODE_THRESHOLD && Boolean(decodedDetails);
+  }
+
+  function clearSophon() {
+    if (sophon) {
+      scene.remove(sophon.group);
+      sophon.dispose();
+      sophon = null;
+    }
+    unfoldAnimating = false;
+    lastUnfoldValue = 0;
+    syncUnfoldUi(0);
+  }
+
+  function clearCarrier() {
+    carrierPositions = null;
+    carrierIndices = null;
+    carrierTriangles = null;
+    lastExportIncludedCarrier = false;
+    hidePlaintext();
+    clearSophon();
+    protection.visible = true;
+    demoState.protectionShell = true;
+    setSophonControlsEnabled(false);
+    setSophonStatus("脑袋闭合，智子不可见。", "locked");
+  }
+
+  function installCarrier(carrier) {
     clearCarrier();
     carrierPositions = Float32Array.from(carrier.positions);
     carrierIndices = Uint32Array.from(carrier.indices);
-    const geometry = makeGeometry(
-      Uint32Array.from(carrier.triangles),
-      Uint8Array.from(carrier.colors)
-    );
-    writePositions(geometry, carrierPositions);
-    const material = new THREE.MeshStandardMaterial({
-      color: 0xe0a15a,
-      roughness: 0.42,
-      metalness: 0.04,
-    });
-    carrierMesh = new THREE.Mesh(geometry, material);
-    scene.add(carrierMesh);
+    carrierTriangles = Uint32Array.from(carrier.triangles);
     protection.visible = false;
-    releasedCarrier = { text, indices: carrierIndices };
+    demoState.protectionShell = false;
+    sophon = createSophon({
+      center: shellCenter,
+      radius: 0.012,
+      cameraTarget: cutawayCamera,
+    });
+    scene.add(sophon.group);
+    sophon.setUnfold(0);
+    sophon.setDecodedData(null);
+    setSophonControlsEnabled(true);
+    syncUnfoldUi(0);
+    setSophonStatus("智子处于折叠态，信息不可读。", "locked");
   }
 
-  function setCutaway(open) {
-    if (open && !decoderUnlocked) {
-      return;
-    }
-    cutawayOpen = open;
-    demoState.cutaway = open;
-    closeCutawayButton.hidden = !open;
+  function applyCutaway(progress) {
+    cutawayProgress = progress;
+    const open = progress > 0.001;
+    demoState.cutaway = progress >= 0.999;
+    closeCutawayButton.hidden = !decoderUnlocked;
     const planes = open ? [clipPlane] : [];
+    clipPlane.constant = CLIP_START * (1 - progress);
     skinMaterial.clippingPlanes = planes;
     corneaMaterial.clippingPlanes = planes;
     skinMaterial.side = open ? THREE.DoubleSide : THREE.FrontSide;
     skinMaterial.needsUpdate = true;
     corneaMaterial.needsUpdate = true;
-    if (open) {
-      camera.position.copy(cutawayCamera);
-      controls.target.copy(shellCenter);
-    } else {
-      camera.position.copy(defaultCamera);
-      controls.target.copy(lookAt);
-    }
+    camera.position.lerpVectors(defaultCamera, cutawayCamera, progress);
+    controls.target.lerpVectors(lookAt, shellCenter, progress);
     controls.update();
+  }
+
+  function startCutaway(target) {
+    cutawayFrom = cutawayProgress;
+    cutawayTo = target;
+    cutawayStart = performance.now();
+    cutawayAnimating = true;
+    controls.enabled = false;
+  }
+
+  function applyUnfold(value) {
+    if (sophon) {
+      sophon.setUnfold(value);
+    }
+    syncUnfoldUi(value);
+    const unfolding = value > lastUnfoldValue + 1e-6;
+    lastUnfoldValue = value;
+    if (value >= SOPHON_DECODE_THRESHOLD) {
+      decodeIfNeeded();
+    } else if (decodedDetails || watermarkTextInput.value) {
+      hidePlaintext();
+      setSophonStatus("智子处于折叠态，信息不可读。", "locked");
+      setDecoderStatus("保护层已打开，智子处于折叠态。", "ok");
+      setWatermarkResult("智子尚未展开，请先展开智子。", "idle");
+    } else if (decoderUnlocked) {
+      setSophonStatus("智子处于折叠态，信息不可读。", "locked");
+      setDecoderStatus("保护层已打开，智子处于折叠态。", "ok");
+      if (unfolding && value > 0) {
+        setWatermarkResult("智子正在展开，达到阈值后才会解码。", "idle");
+      } else {
+        setWatermarkResult("智子尚未展开，请先展开智子。", "idle");
+      }
+    }
+  }
+
+  function startUnfold(target) {
+    unfoldFrom = demoState.sophon.unfold;
+    unfoldTo = target;
+    unfoldStart = performance.now();
+    unfoldAnimating = true;
+  }
+
+  function decodeIfNeeded() {
+    if (!decoderUnlocked || !carrierPositions || !carrierIndices) {
+      return;
+    }
+    if (demoState.sophon.unfold < SOPHON_DECODE_THRESHOLD) {
+      return;
+    }
+    if (decodedDetails) {
+      return;
+    }
+    try {
+      const details = extractWatermarkDetails(openedPositions(), carrierIndices);
+      if (!details.crcOk) {
+        throw new Error("水印校验失败");
+      }
+      decodedDetails = details;
+      if (sophon) {
+        sophon.setDecodedData(details);
+      }
+      showPlaintext(details);
+      demoState.sophon.unfolded = true;
+      setSophonStatus("智子已展开，水印已从原始载体解码。", "ok");
+      setDecoderStatus("保护层已打开，智子已低维展开。", "ok");
+      setWatermarkResult(`展开后解码：${details.text}`, "ok");
+    } catch (error) {
+      hidePlaintext();
+      demoState.watermark.match = false;
+      setWatermarkResult(`展开后仍未能解出：${error.message || error}`, "bad");
+    }
   }
 
   function lockDecoder(reason) {
@@ -391,13 +535,14 @@ async function main() {
     demoState.decoder.unlocked = false;
     demoState.decoder.failed = Boolean(reason);
     demoState.decoder.reason = reason || null;
-    demoState.watermark.extractedText = null;
-    demoState.watermark.match = null;
-    demoState.watermark.source = null;
+    hidePlaintext();
     lastExportIncludedCarrier = false;
+    lastObjText = null;
     clearCarrier();
     closeCutawayButton.hidden = true;
-    setCutaway(false);
+    cutawayAnimating = false;
+    applyCutaway(0);
+    controls.enabled = true;
     if (reason) {
       setDecoderStatus(reason, "bad");
       setWatermarkResult("脑袋保持闭合，颅内水印读不出来。", "bad");
@@ -408,24 +553,20 @@ async function main() {
   }
 
   function unlockDecoder(result) {
-    if (!result.carrier || !result.text) {
+    if (!result.carrier) {
       lockDecoder(LOCKED_MESSAGE);
       return;
     }
-    installCarrier(result.carrier, result.text);
+    installCarrier(result.carrier);
     decoderUnlocked = true;
     demoState.decoder.unlocked = true;
     demoState.decoder.failed = false;
     demoState.decoder.reason = null;
     closeCutawayButton.hidden = false;
-    setCutaway(true);
-    setDecoderStatus("保护层已打开，颅内内容已解出。", "ok");
-    try {
-      extractFromPositions(openedPositions(), "剖开后的颅内载体");
-    } catch (error) {
-      demoState.watermark.match = false;
-      setWatermarkResult(`剖开后仍未能解出：${error.message || error}`, "bad");
-    }
+    hidePlaintext();
+    startCutaway(1);
+    setDecoderStatus("保护层已打开，智子处于折叠态。", "ok");
+    setWatermarkResult("智子尚未展开，请先展开智子。", "idle");
   }
 
   function openedPositions() {
@@ -493,15 +634,41 @@ async function main() {
   intensityInput.addEventListener("input", () => {
     startMorph();
   });
-  resetViewButton.addEventListener("click", () => {
+
+  function closeAndReset() {
     postDecoder("/api/decoder/reset", {}).catch(() => {});
+    if (sophon) {
+      applyUnfold(0);
+    }
     lockDecoder();
     controls.reset();
     controls.update();
+  }
+
+  resetViewButton.addEventListener("click", () => {
+    closeAndReset();
   });
   closeCutawayButton.addEventListener("click", () => {
-    postDecoder("/api/decoder/reset", {}).catch(() => {});
-    lockDecoder();
+    closeAndReset();
+  });
+  unfoldButton.addEventListener("click", () => {
+    if (!decoderUnlocked || !sophon) {
+      return;
+    }
+    startUnfold(1);
+  });
+  foldButton.addEventListener("click", () => {
+    if (!decoderUnlocked || !sophon) {
+      return;
+    }
+    startUnfold(0);
+  });
+  unfoldSlider.addEventListener("input", () => {
+    if (!decoderUnlocked || !sophon) {
+      return;
+    }
+    unfoldAnimating = false;
+    applyUnfold(Number(unfoldSlider.value) / 100);
   });
 
   function resize() {
@@ -521,12 +688,11 @@ async function main() {
     if (lastExportIncludedCarrier) {
       const positions = openedPositions();
       const triangles = new Uint32Array(
-        closedExportTriangles.length + carrierMesh.geometry.index.count
+        closedExportTriangles.length + carrierTriangles.length
       );
       triangles.set(closedExportTriangles, 0);
-      const carrierTris = carrierMesh.geometry.index.array;
-      for (let i = 0; i < carrierTris.length; i += 1) {
-        triangles[closedExportTriangles.length + i] = carrierTris[i] + shellEnd;
+      for (let i = 0; i < carrierTriangles.length; i += 1) {
+        triangles[closedExportTriangles.length + i] = carrierTriangles[i] + shellEnd;
       }
       lastObjText = meshToObj(positions, triangles, `${selected} opened cranial watermark`);
     } else {
@@ -540,18 +706,25 @@ async function main() {
     link.click();
     URL.revokeObjectURL(url);
     if (decoderUnlocked) {
-      setWatermarkResult("已导出打开后的网格 OBJ，可用「提取水印」读回。", "ok");
+      setWatermarkResult("已导出打开后的网格 OBJ，载体坐标保持原始未变形数据。", "ok");
     } else {
       setWatermarkResult("已导出闭合网格 OBJ。脑袋保持闭合，颅内水印读不出来。", "idle");
     }
     return lastObjText;
   }
 
-  function extractFromPositions(positions, source) {
-    if (!decoderUnlocked || !releasedCarrier) {
+  function requireReadable() {
+    if (!decoderUnlocked || !carrierIndices) {
       throw new Error("脑袋保持闭合，颅内水印读不出来");
     }
-    const extracted = extractWatermark(positions, releasedCarrier.indices);
+    if (demoState.sophon.unfold < SOPHON_DECODE_THRESHOLD) {
+      throw new Error(FOLDED_EXTRACT_MESSAGE);
+    }
+  }
+
+  function extractFromPositions(positions, source) {
+    requireReadable();
+    const extracted = extractWatermark(positions, carrierIndices);
     return reportExtraction(extracted.text, source);
   }
 
@@ -564,9 +737,7 @@ async function main() {
   });
   extractButton.addEventListener("click", () => {
     try {
-      if (!decoderUnlocked) {
-        throw new Error("脑袋保持闭合，颅内水印读不出来");
-      }
+      requireReadable();
       if (lastObjText && lastExportIncludedCarrier) {
         extractFromPositions(parseObjVertices(lastObjText), "导出的 OBJ");
       } else {
@@ -583,6 +754,7 @@ async function main() {
       return;
     }
     try {
+      requireReadable();
       const text = await file.text();
       lastObjText = text;
       lastExportIncludedCarrier = decoderUnlocked;
@@ -595,9 +767,7 @@ async function main() {
 
   demoState.exportObj = exportCurrentObj;
   demoState.extractWatermark = () => {
-    if (!decoderUnlocked) {
-      throw new Error("脑袋保持闭合，颅内水印读不出来");
-    }
+    requireReadable();
     if (lastObjText && lastExportIncludedCarrier) {
       return extractFromPositions(parseObjVertices(lastObjText), "导出的 OBJ");
     }
@@ -614,12 +784,29 @@ async function main() {
   function tick(now) {
     if (morphing) {
       const t = Math.min(1, (now - morphStart) / MORPH_MS);
-      const eased = t * t * (3 - 2 * t);
-      lerpPositions(current, morphFrom, morphTo, eased);
+      lerpPositions(current, morphFrom, morphTo, easeInOut(t));
       if (t >= 1) {
         morphing = false;
       }
       commitPositions();
+    }
+    if (cutawayAnimating) {
+      const t = Math.min(1, (now - cutawayStart) / CUTAWAY_MS);
+      applyCutaway(cutawayFrom + (cutawayTo - cutawayFrom) * easeInOut(t));
+      if (t >= 1) {
+        cutawayAnimating = false;
+        controls.enabled = true;
+      }
+    }
+    if (unfoldAnimating) {
+      const t = Math.min(1, (now - unfoldStart) / UNFOLD_MS);
+      applyUnfold(unfoldFrom + (unfoldTo - unfoldFrom) * easeInOut(t));
+      if (t >= 1) {
+        unfoldAnimating = false;
+      }
+    }
+    if (sophon) {
+      sophon.update(now / 1000);
     }
     controls.update();
     renderer.render(scene, camera);
