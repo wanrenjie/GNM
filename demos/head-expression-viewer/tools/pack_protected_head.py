@@ -212,9 +212,14 @@ def main() -> None:
       "colors": [28, 18, 18] * int(carrier_positions.shape[0]),
   }
   sealed_path = args.sealed / "cranial_payload.json"
-  sealed_path.write_text(
-      json.dumps(sealed, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-  )
+  if sealed_path.exists():
+    existing = json.loads(sealed_path.read_text(encoding="utf-8"))
+    if "ciphertext" in existing:
+      print(f"kept encrypted {sealed_path}")
+    else:
+      raise RuntimeError("拒绝把未加密的颅内载体写进 sealed/")
+  else:
+    raise RuntimeError("缺少已加密的 sealed/cranial_payload.json")
 
   manifest.update({
       "vertexCount": base_count + int(shell_positions.shape[0]),

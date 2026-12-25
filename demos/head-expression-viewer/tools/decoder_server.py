@@ -13,30 +13,59 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Serve the head demo and check the agreed action sequence on the server.
+"""Serve the head demo and check actions without storing the sequence.
 
-The page never receives the expected sequence. The sealed cranial payload is
-not served as a static file. It is returned only after the server accepts the
-full action sequence.
+The expected actions are kept only as salted digests. The cranial payload stays
+encrypted until the submitted actions match those digests. The decryption key
+is derived from the actions the client just submitted.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import secrets
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
 
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
 _ROOT = Path(__file__).resolve().parents[1]
 _SEALED = _ROOT / "sealed" / "cranial_payload.json"
-_EXPECTED = ("surprise", "wink_left", "pucker", "squint")
-_SESSIONS: dict[str, int] = {}
+_STEP_SALT = bytes.fromhex("7c1e0b9a4d2f6853a0c7e1946b5d382f")
+_STEP_DIGESTS = (
+    "ba858ee697f42695997f88219b7c6423172c792ad49e209f154c0134cd404f5f",
+    "a1c824a540e20fd1d899a418bbf696ef7dd45eccdd5cc95fcb1f8394a7c90dd9",
+    "b85f516e84679644e23d949f727994feb61441050166e42afd2ec969cc92ae57",
+    "c4803ecf172a7e0aedcba19ec4dd1e78069b093c6f7027ed51b013fdc6b8ac62",
+)
+_SESSIONS: dict[str, list[str]] = {}
 _BLOCKED_PREFIXES = ("/sealed/", "/tools/", "/assets/watermark_carriers.json")
 
 
-def _payload() -> dict:
-  return json.loads(_SEALED.read_text(encoding="utf-8"))
+def _step_digest(index: int, action: str) -> str:
+  return hashlib.sha256(
+      _STEP_SALT + bytes([index]) + action.encode("utf-8")
+  ).hexdigest()
+
+
+def _derive_key(actions: list[str], salt_hex: str, rounds: int) -> bytes:
+  material = "|".join(actions).encode("utf-8")
+  return hashlib.pbkdf2_hmac(
+      "sha256", material, bytes.fromhex(salt_hex), rounds, dklen=32
+  )
+
+
+def _open_payload(actions: list[str]) -> dict:
+  sealed = json.loads(_SEALED.read_text(encoding="utf-8"))
+  key = _derive_key(actions, sealed["kdfSalt"], int(sealed["kdfRounds"]))
+  plain = AESGCM(key).decrypt(
+      bytes.fromhex(sealed["nonce"]),
+      bytes.fromhex(sealed["ciphertext"]),
+      None,
+  )
+  return json.loads(plain.decode("utf-8"))
 
 
 class DecoderHandler(SimpleHTTPRequestHandler):
@@ -87,7 +116,7 @@ class DecoderHandler(SimpleHTTPRequestHandler):
 
     session_id = self._session_id() or secrets.token_hex(16)
     if path == "/api/decoder/reset":
-      _SESSIONS[session_id] = 0
+      _SESSIONS[session_id] = []
       self._send_json({"ok": True, "complete": False}, session_id=session_id)
       return
     if path != "/api/decoder/action":
@@ -96,20 +125,29 @@ class DecoderHandler(SimpleHTTPRequestHandler):
 
     action = str(body.get("action", ""))
     intensity = int(body.get("intensity", 0))
-    step = _SESSIONS.get(session_id, 0)
-    if intensity != 100 or action != _EXPECTED[step]:
-      _SESSIONS[session_id] = 0
+    actions = list(_SESSIONS.get(session_id, []))
+    step = len(actions)
+    if (
+        intensity != 100
+        or step >= len(_STEP_DIGESTS)
+        or _step_digest(step, action) != _STEP_DIGESTS[step]
+    ):
+      _SESSIONS[session_id] = []
       self._send_json({"ok": False, "complete": False}, session_id=session_id)
       return
 
-    step += 1
-    if step < len(_EXPECTED):
-      _SESSIONS[session_id] = step
+    actions.append(action)
+    if len(actions) < len(_STEP_DIGESTS):
+      _SESSIONS[session_id] = actions
       self._send_json({"ok": True, "complete": False}, session_id=session_id)
       return
 
-    _SESSIONS[session_id] = 0
-    payload = _payload()
+    _SESSIONS[session_id] = []
+    try:
+      payload = _open_payload(actions)
+    except Exception:
+      self._send_json({"ok": False, "complete": False}, session_id=session_id)
+      return
     self._send_json(
         {
             "ok": True,
