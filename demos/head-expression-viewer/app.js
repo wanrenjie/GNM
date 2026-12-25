@@ -9,12 +9,7 @@ import {
 const MAGIC = "GNMHEAD1";
 const MORPH_MS = 280;
 const DECODER_SEQUENCE = ["surprise", "wink_left", "pucker", "squint"];
-const DECODER_LABELS = {
-  surprise: "惊讶",
-  wink_left: "左眨眼",
-  pucker: "嘟嘴",
-  squint: "眯眼",
-};
+const LOCKED_MESSAGE = "动作不符，脑袋保持闭合，颅内内容读不出来。";
 
 const canvas = document.querySelector("#viewport");
 const statusEl = document.querySelector("#status");
@@ -23,7 +18,6 @@ const intensityInput = document.querySelector("#intensity");
 const intensityValue = document.querySelector("#intensity-value");
 const resetViewButton = document.querySelector("#reset-view");
 const closeCutawayButton = document.querySelector("#close-cutaway");
-const decoderSteps = document.querySelector("#decoder-steps");
 const decoderStatus = document.querySelector("#decoder-status");
 const watermarkTextInput = document.querySelector("#watermark-text");
 const exportButton = document.querySelector("#export-obj");
@@ -51,7 +45,6 @@ const demoState = {
     step: 0,
     failed: false,
     reason: null,
-    sequence: DECODER_SEQUENCE.slice(),
   },
 };
 window.__gnmDemo = demoState;
@@ -288,8 +281,14 @@ async function main() {
   let selected = "neutral";
   const bakedText = manifest.watermarkText;
   let lastObjText = null;
+  let lastExportIncludedCarrier = false;
   let decoderStep = 0;
   let decoderUnlocked = false;
+  const closedExportTriangles = new Uint32Array(
+    split.shell.length + mesh.corneaIndices.length
+  );
+  closedExportTriangles.set(split.shell, 0);
+  closedExportTriangles.set(mesh.corneaIndices, split.shell.length);
   const exportTriangles = new Uint32Array(
     mesh.opaqueIndices.length + mesh.corneaIndices.length
   );
@@ -336,16 +335,6 @@ async function main() {
   }
 
   function renderDecoderProgress() {
-    const items = decoderSteps.querySelectorAll("li");
-    items.forEach((item, index) => {
-      if (decoderUnlocked || index < decoderStep) {
-        item.dataset.state = "done";
-      } else if (!decoderUnlocked && index === decoderStep) {
-        item.dataset.state = "next";
-      } else {
-        item.dataset.state = "idle";
-      }
-    });
     demoState.decoder.unlocked = decoderUnlocked;
     demoState.decoder.step = decoderStep;
   }
@@ -363,10 +352,10 @@ async function main() {
     renderDecoderProgress();
     if (reason) {
       setDecoderStatus(reason, "bad");
-      setWatermarkResult("头部保持闭合，颅内水印读不出来。", "bad");
+      setWatermarkResult("脑袋保持闭合，颅内水印读不出来。", "bad");
     } else {
-      setDecoderStatus("约定动作尚未完成，脑袋保持闭合，颅内内容读不出来。", "locked");
-      setWatermarkResult("头部闭合，约定动作未完成，颅内水印读不出来。", "idle");
+      setDecoderStatus("脑袋保持闭合，颅内内容读不出来。", "locked");
+      setWatermarkResult("脑袋保持闭合，颅内水印读不出来。", "idle");
     }
   }
 
@@ -378,7 +367,7 @@ async function main() {
     closeCutawayButton.hidden = false;
     setCutaway(true);
     renderDecoderProgress();
-    setDecoderStatus("约定动作已按顺序完成，脑袋已剖开。", "ok");
+    setDecoderStatus("脑袋已剖开，颅内内容已解出。", "ok");
     try {
       extractFromPositions(current, "剖开后的颅内载体");
     } catch (error) {
@@ -393,16 +382,12 @@ async function main() {
     }
     const intensity = Number(intensityInput.value);
     if (id !== "neutral" && intensity !== 100) {
-      lockDecoder("动作强度不是 100%，脑袋保持闭合，颅内内容读不出来。请从「惊讶」重新开始。");
+      lockDecoder(LOCKED_MESSAGE);
       return;
     }
     const expected = DECODER_SEQUENCE[decoderStep];
     if (id !== expected) {
-      const expectedLabel = DECODER_LABELS[expected];
-      const actualLabel = manifest.expressions.find((item) => item.id === id)?.label || id;
-      lockDecoder(
-        `动作不符：当前需要「${expectedLabel}」，实际是「${actualLabel}」。脑袋保持闭合，请从「惊讶」重新开始。`
-      );
+      lockDecoder(LOCKED_MESSAGE);
       return;
     }
     decoderStep += 1;
@@ -413,9 +398,8 @@ async function main() {
       unlockDecoder();
       return;
     }
-    const nextLabel = DECODER_LABELS[DECODER_SEQUENCE[decoderStep]];
-    setDecoderStatus(`已完成 ${decoderStep} / 4 步。下一步是「${nextLabel}」。脑袋仍保持闭合。`, "locked");
-    setWatermarkResult("头部闭合，约定动作未完成，颅内水印读不出来。", "idle");
+    setDecoderStatus("脑袋保持闭合，颅内内容读不出来。", "locked");
+    setWatermarkResult("脑袋保持闭合，颅内水印读不出来。", "idle");
   }
 
   function setCutaway(open) {
@@ -501,10 +485,13 @@ async function main() {
       throw new Error("请等待表情切换完成后再导出");
     }
     commitPositions();
+    lastExportIncludedCarrier = decoderUnlocked;
     lastObjText = meshToObj(
-      current,
-      exportTriangles,
-      `${selected} generated watermark`
+      lastExportIncludedCarrier ? current : current.subarray(0, baseVertexCount * 3),
+      lastExportIncludedCarrier ? exportTriangles : closedExportTriangles,
+      lastExportIncludedCarrier
+        ? `${selected} opened cranial watermark`
+        : `${selected} closed head`
     );
     const blob = new Blob([lastObjText], { type: "text/plain" });
     const url = URL.createObjectURL(blob);
@@ -514,16 +501,16 @@ async function main() {
     link.click();
     URL.revokeObjectURL(url);
     if (decoderUnlocked) {
-      setWatermarkResult("已导出当前网格 OBJ，脑袋已剖开，可用「提取水印」读回。", "ok");
+      setWatermarkResult("已导出剖开后的网格 OBJ，可用「提取水印」读回。", "ok");
     } else {
-      setWatermarkResult("已导出当前网格 OBJ。脑袋仍闭合，约定动作未完成，颅内水印读不出来。", "idle");
+      setWatermarkResult("已导出闭合网格 OBJ。脑袋保持闭合，颅内水印读不出来。", "idle");
     }
     return lastObjText;
   }
 
   function extractFromPositions(positions, source) {
     if (!decoderUnlocked) {
-      throw new Error("头部闭合，约定动作未完成，颅内水印读不出来");
+      throw new Error("脑袋保持闭合，颅内水印读不出来");
     }
     const extracted = extractWatermark(positions, carriers.indices);
     return reportExtraction(extracted.text, source);
@@ -538,7 +525,7 @@ async function main() {
   });
   extractButton.addEventListener("click", () => {
     try {
-      if (lastObjText) {
+      if (lastObjText && lastExportIncludedCarrier) {
         extractFromPositions(parseObjVertices(lastObjText), "导出的 OBJ");
       } else {
         extractFromPositions(current, "当前网格");
@@ -565,7 +552,7 @@ async function main() {
 
   demoState.exportObj = exportCurrentObj;
   demoState.extractWatermark = () => {
-    if (lastObjText) {
+    if (lastObjText && lastExportIncludedCarrier) {
       return extractFromPositions(parseObjVertices(lastObjText), "导出的 OBJ");
     }
     return extractFromPositions(current, "当前网格");
