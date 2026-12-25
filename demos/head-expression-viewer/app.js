@@ -8,7 +8,6 @@ import {
 
 const MAGIC = "GNMHEAD1";
 const MORPH_MS = 280;
-const DECODER_SEQUENCE = ["surprise", "wink_left", "pucker", "squint"];
 const LOCKED_MESSAGE = "动作不符，脑袋保持闭合，颅内内容读不出来。";
 
 const canvas = document.querySelector("#viewport");
@@ -37,15 +36,14 @@ const demoState = {
     extractedText: null,
     match: null,
     source: null,
-    maxMove: 0,
   },
   cutaway: false,
   decoder: {
     unlocked: false,
-    step: 0,
     failed: false,
     reason: null,
   },
+  protectionShell: true,
 };
 window.__gnmDemo = demoState;
 
@@ -87,11 +85,11 @@ function parseBinary(buffer, manifest) {
   if (vertexCount !== manifest.vertexCount) {
     throw new Error("清单与网格顶点数量不一致");
   }
-  if (!manifest.watermarkBaked || !manifest.baseVertexCount) {
-    throw new Error("网格不是生成时写入水印的头部");
+  if (!manifest.protectionShell || !manifest.baseVertexCount || !manifest.shellVertexCount) {
+    throw new Error("网格缺少颅内保护层");
   }
-  if (manifest.baseVertexCount >= vertexCount) {
-    throw new Error("生成网格缺少颅腔内载体");
+  if (manifest.carrierInPublicMesh) {
+    throw new Error("公开网格不应包含颅内载体");
   }
   if (expressionCount !== manifest.expressions.length) {
     throw new Error("清单与表情数量不一致");
@@ -139,32 +137,31 @@ function writePositions(geometry, positions) {
   geometry.computeVertexNormals();
 }
 
-function splitOpaqueTriangles(indices, baseVertexCount) {
+function splitPublicTriangles(indices, baseVertexCount, shellEnd) {
+  const skin = [];
   const shell = [];
-  const carrier = [];
   for (let i = 0; i < indices.length; i += 3) {
     const a = indices[i];
     const b = indices[i + 1];
     const c = indices[i + 2];
     if (a < baseVertexCount && b < baseVertexCount && c < baseVertexCount) {
-      shell.push(a, b, c);
+      skin.push(a, b, c);
     } else if (
       a >= baseVertexCount &&
       b >= baseVertexCount &&
-      c >= baseVertexCount
+      c >= baseVertexCount &&
+      a < shellEnd &&
+      b < shellEnd &&
+      c < shellEnd
     ) {
-      carrier.push(
-        a - baseVertexCount,
-        b - baseVertexCount,
-        c - baseVertexCount
-      );
+      shell.push(a - baseVertexCount, b - baseVertexCount, c - baseVertexCount);
     } else {
-      throw new Error("网格三角面跨越了外壳和颅内载体");
+      throw new Error("公开网格三角面划分不正确");
     }
   }
   return {
+    skin: Uint32Array.from(skin),
     shell: Uint32Array.from(shell),
-    carrier: Uint32Array.from(carrier),
   };
 }
 
@@ -175,6 +172,19 @@ function lerpPositions(out, from, to, t) {
   }
 }
 
+async function postDecoder(path, body) {
+  const response = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    credentials: "same-origin",
+    body: JSON.stringify(body || {}),
+  });
+  if (!response.ok) {
+    throw new Error("校验服务不可用");
+  }
+  return response.json();
+}
+
 async function main() {
   const manifest = await fetch("./assets/manifest.json").then((response) => {
     if (!response.ok) {
@@ -182,21 +192,6 @@ async function main() {
     }
     return response.json();
   });
-  const carriers = await fetch("./assets/watermark_carriers.json").then((response) => {
-    if (!response.ok) {
-      throw new Error("无法读取水印载体顶点");
-    }
-    return response.json();
-  });
-  if (
-    carriers.region !== "cranial_interior" ||
-    carriers.baseVertexCount !== manifest.baseVertexCount ||
-    carriers.vertexCount !== manifest.vertexCount ||
-    !carriers.watermarkBaked ||
-    !Array.isArray(carriers.triangles)
-  ) {
-    throw new Error("水印载体不是生成时写入的颅腔内载体");
-  }
   const binary = await fetch(`./assets/${manifest.binary}`).then((response) => {
     if (!response.ok) {
       throw new Error("无法读取头部网格");
@@ -205,9 +200,11 @@ async function main() {
   });
   const mesh = parseBinary(binary, manifest);
   const baseVertexCount = manifest.baseVertexCount;
-  const split = splitOpaqueTriangles(mesh.opaqueIndices, baseVertexCount);
-  const shellColors = mesh.colors.subarray(0, baseVertexCount * 3);
-  const carrierColors = mesh.colors.subarray(baseVertexCount * 3);
+  const shellVertexCount = manifest.shellVertexCount;
+  const shellEnd = baseVertexCount + shellVertexCount;
+  const split = splitPublicTriangles(mesh.opaqueIndices, baseVertexCount, shellEnd);
+  const skinColors = mesh.colors.subarray(0, baseVertexCount * 3);
+  const shellColors = mesh.colors.subarray(baseVertexCount * 3);
   const combinedExpressions = mesh.expressions;
 
   const renderer = new THREE.WebGLRenderer({
@@ -240,18 +237,19 @@ async function main() {
   fill.position.set(-0.6, 0.2, 0.3);
   scene.add(fill);
 
+  const skinGeometry = makeGeometry(split.skin, skinColors);
   const shellGeometry = makeGeometry(split.shell, shellColors);
-  const carrierGeometry = makeGeometry(split.carrier, carrierColors);
   const corneaGeometry = makeGeometry(mesh.corneaIndices, mesh.colors);
-  const shellMaterial = new THREE.MeshStandardMaterial({
+  const skinMaterial = new THREE.MeshStandardMaterial({
     vertexColors: true,
     roughness: 0.48,
     metalness: 0.02,
   });
-  const carrierMaterial = new THREE.MeshStandardMaterial({
+  const shellMaterial = new THREE.MeshStandardMaterial({
     vertexColors: true,
-    roughness: 0.42,
-    metalness: 0.04,
+    roughness: 0.4,
+    metalness: 0.08,
+    side: THREE.DoubleSide,
   });
   const corneaMaterial = new THREE.MeshPhysicalMaterial({
     color: 0xffffff,
@@ -262,15 +260,16 @@ async function main() {
     transmission: 0.7,
     thickness: 0.01,
   });
-  const head = new THREE.Mesh(shellGeometry, shellMaterial);
-  const carrier = new THREE.Mesh(carrierGeometry, carrierMaterial);
+  const head = new THREE.Mesh(skinGeometry, skinMaterial);
+  const protection = new THREE.Mesh(shellGeometry, shellMaterial);
   const cornea = new THREE.Mesh(corneaGeometry, corneaMaterial);
-  scene.add(head, carrier, cornea);
+  scene.add(head, protection, cornea);
 
   const clipPlane = new THREE.Plane(new THREE.Vector3(-1, 0, 0), 0);
-  const carrierCenter = new THREE.Vector3(...carriers.center);
+  const shellCenter = new THREE.Vector3(...manifest.shellCenter);
   const cutawayCamera = new THREE.Vector3(0.34, 0.33, 0.22);
   let cutawayOpen = false;
+  let releasedCarrier = null;
   renderer.localClippingEnabled = true;
 
   const current = new Float32Array(combinedExpressions.neutral);
@@ -279,26 +278,21 @@ async function main() {
   let morphStart = 0;
   let morphing = false;
   let selected = "neutral";
-  const bakedText = manifest.watermarkText;
   let lastObjText = null;
   let lastExportIncludedCarrier = false;
-  let decoderStep = 0;
   let decoderUnlocked = false;
+  let carrierMesh = null;
+  let carrierPositions = null;
+  let carrierIndices = null;
   const closedExportTriangles = new Uint32Array(
-    split.shell.length + mesh.corneaIndices.length
-  );
-  closedExportTriangles.set(split.shell, 0);
-  closedExportTriangles.set(mesh.corneaIndices, split.shell.length);
-  const exportTriangles = new Uint32Array(
     mesh.opaqueIndices.length + mesh.corneaIndices.length
   );
-  exportTriangles.set(mesh.opaqueIndices, 0);
-  exportTriangles.set(mesh.corneaIndices, mesh.opaqueIndices.length);
-  watermarkTextInput.value = bakedText;
+  closedExportTriangles.set(mesh.opaqueIndices, 0);
+  closedExportTriangles.set(mesh.corneaIndices, mesh.opaqueIndices.length);
 
   function reportExtraction(text, source) {
     const expected = watermarkTextInput.value.trim();
-    const match = text === bakedText && text === expected;
+    const match = Boolean(releasedCarrier) && text === releasedCarrier.text && text === expected;
     demoState.watermark.extractedText = text;
     demoState.watermark.match = match;
     demoState.watermark.source = source;
@@ -326,80 +320,47 @@ async function main() {
   }
 
   function commitPositions() {
-    writePositions(shellGeometry, current.subarray(0, baseVertexCount * 3));
-    writePositions(carrierGeometry, current.subarray(baseVertexCount * 3));
+    writePositions(skinGeometry, current.subarray(0, baseVertexCount * 3));
+    writePositions(shellGeometry, current.subarray(baseVertexCount * 3));
     writePositions(corneaGeometry, current);
     demoState.vertexChecksum = checksum(current);
     demoState.expression = selected;
-    demoState.vertexCount = manifest.vertexCount;
+    demoState.vertexCount = decoderUnlocked
+      ? shellEnd + (carrierPositions ? carrierPositions.length / 3 : 0)
+      : shellEnd;
   }
 
-  function renderDecoderProgress() {
-    demoState.decoder.unlocked = decoderUnlocked;
-    demoState.decoder.step = decoderStep;
+  function clearCarrier() {
+    if (carrierMesh) {
+      scene.remove(carrierMesh);
+      carrierMesh.geometry.dispose();
+      carrierMesh.material.dispose();
+      carrierMesh = null;
+    }
+    carrierPositions = null;
+    carrierIndices = null;
+    releasedCarrier = null;
+    protection.visible = true;
   }
 
-  function lockDecoder(reason) {
-    decoderUnlocked = false;
-    decoderStep = 0;
-    demoState.decoder.failed = Boolean(reason);
-    demoState.decoder.reason = reason || null;
-    demoState.watermark.extractedText = null;
-    demoState.watermark.match = null;
-    demoState.watermark.source = null;
-    closeCutawayButton.hidden = true;
-    setCutaway(false);
-    renderDecoderProgress();
-    if (reason) {
-      setDecoderStatus(reason, "bad");
-      setWatermarkResult("脑袋保持闭合，颅内水印读不出来。", "bad");
-    } else {
-      setDecoderStatus("脑袋保持闭合，颅内内容读不出来。", "locked");
-      setWatermarkResult("脑袋保持闭合，颅内水印读不出来。", "idle");
-    }
-  }
-
-  function unlockDecoder() {
-    decoderUnlocked = true;
-    decoderStep = DECODER_SEQUENCE.length;
-    demoState.decoder.failed = false;
-    demoState.decoder.reason = null;
-    closeCutawayButton.hidden = false;
-    setCutaway(true);
-    renderDecoderProgress();
-    setDecoderStatus("脑袋已剖开，颅内内容已解出。", "ok");
-    try {
-      extractFromPositions(current, "剖开后的颅内载体");
-    } catch (error) {
-      demoState.watermark.match = false;
-      setWatermarkResult(`剖开后仍未能解出：${error.message || error}`, "bad");
-    }
-  }
-
-  function recordDecoderAction(id) {
-    if (decoderUnlocked) {
-      return;
-    }
-    const intensity = Number(intensityInput.value);
-    if (id !== "neutral" && intensity !== 100) {
-      lockDecoder(LOCKED_MESSAGE);
-      return;
-    }
-    const expected = DECODER_SEQUENCE[decoderStep];
-    if (id !== expected) {
-      lockDecoder(LOCKED_MESSAGE);
-      return;
-    }
-    decoderStep += 1;
-    demoState.decoder.failed = false;
-    demoState.decoder.reason = null;
-    renderDecoderProgress();
-    if (decoderStep === DECODER_SEQUENCE.length) {
-      unlockDecoder();
-      return;
-    }
-    setDecoderStatus("脑袋保持闭合，颅内内容读不出来。", "locked");
-    setWatermarkResult("脑袋保持闭合，颅内水印读不出来。", "idle");
+  function installCarrier(carrier, text) {
+    clearCarrier();
+    carrierPositions = Float32Array.from(carrier.positions);
+    carrierIndices = Uint32Array.from(carrier.indices);
+    const geometry = makeGeometry(
+      Uint32Array.from(carrier.triangles),
+      Uint8Array.from(carrier.colors)
+    );
+    writePositions(geometry, carrierPositions);
+    const material = new THREE.MeshStandardMaterial({
+      color: 0xe0a15a,
+      roughness: 0.42,
+      metalness: 0.04,
+    });
+    carrierMesh = new THREE.Mesh(geometry, material);
+    scene.add(carrierMesh);
+    protection.visible = false;
+    releasedCarrier = { text, indices: carrierIndices };
   }
 
   function setCutaway(open) {
@@ -410,24 +371,93 @@ async function main() {
     demoState.cutaway = open;
     closeCutawayButton.hidden = !open;
     const planes = open ? [clipPlane] : [];
-    shellMaterial.clippingPlanes = planes;
+    skinMaterial.clippingPlanes = planes;
     corneaMaterial.clippingPlanes = planes;
-    shellMaterial.side = open ? THREE.DoubleSide : THREE.FrontSide;
-    shellMaterial.needsUpdate = true;
+    skinMaterial.side = open ? THREE.DoubleSide : THREE.FrontSide;
+    skinMaterial.needsUpdate = true;
     corneaMaterial.needsUpdate = true;
     if (open) {
-      carrierMaterial.vertexColors = false;
-      carrierMaterial.color.set(0xe0a15a);
       camera.position.copy(cutawayCamera);
-      controls.target.copy(carrierCenter);
+      controls.target.copy(shellCenter);
     } else {
-      carrierMaterial.vertexColors = true;
-      carrierMaterial.color.set(0xffffff);
       camera.position.copy(defaultCamera);
       controls.target.copy(lookAt);
     }
-    carrierMaterial.needsUpdate = true;
     controls.update();
+  }
+
+  function lockDecoder(reason) {
+    decoderUnlocked = false;
+    demoState.decoder.unlocked = false;
+    demoState.decoder.failed = Boolean(reason);
+    demoState.decoder.reason = reason || null;
+    demoState.watermark.extractedText = null;
+    demoState.watermark.match = null;
+    demoState.watermark.source = null;
+    lastExportIncludedCarrier = false;
+    clearCarrier();
+    closeCutawayButton.hidden = true;
+    setCutaway(false);
+    if (reason) {
+      setDecoderStatus(reason, "bad");
+      setWatermarkResult("脑袋保持闭合，颅内水印读不出来。", "bad");
+    } else {
+      setDecoderStatus("脑袋保持闭合，颅内内容读不出来。", "locked");
+      setWatermarkResult("脑袋保持闭合，颅内水印读不出来。", "idle");
+    }
+  }
+
+  function unlockDecoder(result) {
+    if (!result.carrier || !result.text) {
+      lockDecoder(LOCKED_MESSAGE);
+      return;
+    }
+    installCarrier(result.carrier, result.text);
+    decoderUnlocked = true;
+    demoState.decoder.unlocked = true;
+    demoState.decoder.failed = false;
+    demoState.decoder.reason = null;
+    closeCutawayButton.hidden = false;
+    setCutaway(true);
+    setDecoderStatus("保护层已打开，颅内内容已解出。", "ok");
+    try {
+      extractFromPositions(openedPositions(), "剖开后的颅内载体");
+    } catch (error) {
+      demoState.watermark.match = false;
+      setWatermarkResult(`剖开后仍未能解出：${error.message || error}`, "bad");
+    }
+  }
+
+  function openedPositions() {
+    if (!carrierPositions) {
+      throw new Error("颅内载体尚未释放");
+    }
+    const positions = new Float32Array(current.length + carrierPositions.length);
+    positions.set(current, 0);
+    positions.set(carrierPositions, current.length);
+    return positions;
+  }
+
+  async function recordDecoderAction(id) {
+    if (decoderUnlocked) {
+      return;
+    }
+    const intensity = id === "neutral" ? 100 : Number(intensityInput.value);
+    try {
+      const result = await postDecoder("/api/decoder/action", { action: id, intensity });
+      if (!result.ok) {
+        lockDecoder(LOCKED_MESSAGE);
+        return;
+      }
+      if (result.complete) {
+        unlockDecoder(result);
+        return;
+      }
+      setDecoderStatus("脑袋保持闭合，颅内内容读不出来。", "locked");
+      setWatermarkResult("脑袋保持闭合，颅内水印读不出来。", "idle");
+    } catch (error) {
+      lockDecoder(error.message || LOCKED_MESSAGE);
+    }
   }
 
   function startMorph() {
@@ -464,11 +494,13 @@ async function main() {
     startMorph();
   });
   resetViewButton.addEventListener("click", () => {
+    postDecoder("/api/decoder/reset", {}).catch(() => {});
     lockDecoder();
     controls.reset();
     controls.update();
   });
   closeCutawayButton.addEventListener("click", () => {
+    postDecoder("/api/decoder/reset", {}).catch(() => {});
     lockDecoder();
   });
 
@@ -485,14 +517,21 @@ async function main() {
       throw new Error("请等待表情切换完成后再导出");
     }
     commitPositions();
-    lastExportIncludedCarrier = decoderUnlocked;
-    lastObjText = meshToObj(
-      lastExportIncludedCarrier ? current : current.subarray(0, baseVertexCount * 3),
-      lastExportIncludedCarrier ? exportTriangles : closedExportTriangles,
-      lastExportIncludedCarrier
-        ? `${selected} opened cranial watermark`
-        : `${selected} closed head`
-    );
+    lastExportIncludedCarrier = decoderUnlocked && Boolean(carrierPositions);
+    if (lastExportIncludedCarrier) {
+      const positions = openedPositions();
+      const triangles = new Uint32Array(
+        closedExportTriangles.length + carrierMesh.geometry.index.count
+      );
+      triangles.set(closedExportTriangles, 0);
+      const carrierTris = carrierMesh.geometry.index.array;
+      for (let i = 0; i < carrierTris.length; i += 1) {
+        triangles[closedExportTriangles.length + i] = carrierTris[i] + shellEnd;
+      }
+      lastObjText = meshToObj(positions, triangles, `${selected} opened cranial watermark`);
+    } else {
+      lastObjText = meshToObj(current, closedExportTriangles, `${selected} closed head`);
+    }
     const blob = new Blob([lastObjText], { type: "text/plain" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
@@ -501,7 +540,7 @@ async function main() {
     link.click();
     URL.revokeObjectURL(url);
     if (decoderUnlocked) {
-      setWatermarkResult("已导出剖开后的网格 OBJ，可用「提取水印」读回。", "ok");
+      setWatermarkResult("已导出打开后的网格 OBJ，可用「提取水印」读回。", "ok");
     } else {
       setWatermarkResult("已导出闭合网格 OBJ。脑袋保持闭合，颅内水印读不出来。", "idle");
     }
@@ -509,10 +548,10 @@ async function main() {
   }
 
   function extractFromPositions(positions, source) {
-    if (!decoderUnlocked) {
+    if (!decoderUnlocked || !releasedCarrier) {
       throw new Error("脑袋保持闭合，颅内水印读不出来");
     }
-    const extracted = extractWatermark(positions, carriers.indices);
+    const extracted = extractWatermark(positions, releasedCarrier.indices);
     return reportExtraction(extracted.text, source);
   }
 
@@ -525,10 +564,13 @@ async function main() {
   });
   extractButton.addEventListener("click", () => {
     try {
+      if (!decoderUnlocked) {
+        throw new Error("脑袋保持闭合，颅内水印读不出来");
+      }
       if (lastObjText && lastExportIncludedCarrier) {
         extractFromPositions(parseObjVertices(lastObjText), "导出的 OBJ");
       } else {
-        extractFromPositions(current, "当前网格");
+        extractFromPositions(openedPositions(), "当前网格");
       }
     } catch (error) {
       demoState.watermark.match = false;
@@ -543,6 +585,7 @@ async function main() {
     try {
       const text = await file.text();
       lastObjText = text;
+      lastExportIncludedCarrier = decoderUnlocked;
       extractFromPositions(parseObjVertices(text), file.name);
     } catch (error) {
       demoState.watermark.match = false;
@@ -552,15 +595,19 @@ async function main() {
 
   demoState.exportObj = exportCurrentObj;
   demoState.extractWatermark = () => {
+    if (!decoderUnlocked) {
+      throw new Error("脑袋保持闭合，颅内水印读不出来");
+    }
     if (lastObjText && lastExportIncludedCarrier) {
       return extractFromPositions(parseObjVertices(lastObjText), "导出的 OBJ");
     }
-    return extractFromPositions(current, "当前网格");
+    return extractFromPositions(openedPositions(), "当前网格");
   };
   demoState.getLastObj = () => lastObjText;
+
+  await postDecoder("/api/decoder/reset", {});
   lockDecoder();
   commitPositions();
-  demoState.watermark.embeddedText = bakedText;
   demoState.ready = true;
   setStatus("当前表情：中性", "ready");
 
