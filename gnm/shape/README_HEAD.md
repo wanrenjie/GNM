@@ -42,6 +42,10 @@ To experiment with generating a human head mesh from custom identity,
 expression, joint rotations and global translation, please see
 `gnm/shape/demos/gnm_head_demo.ipynb`.
 
+A small browser demo that orbits the exported GNM Head mesh and switches
+semantic expressions is in `demos/head-expression-viewer/`. Serve that folder
+over HTTP and open `index.html`; see its README for export and usage notes.
+
 ![sampling](assets/readme/gnm_head_demo.gif)
 
 ## Using the Semantic Sampler
