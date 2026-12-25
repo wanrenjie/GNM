@@ -27,7 +27,8 @@ import json
 import secrets
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from posixpath import normpath
+from urllib.parse import unquote, urlparse
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
@@ -46,7 +47,25 @@ _BLOCKED_PREFIXES = (
     "/tools/",
     "/assets/watermark_carriers.json",
     "/assets/shape_watermark.json",
+    "/assets/shape_watermark_extractor.bin",
 )
+
+
+def _normalized_path(raw: str) -> str:
+  path = normpath(unquote(urlparse(raw).path) or "/")
+  if not path.startswith("/"):
+    path = "/" + path
+  while path.startswith("//"):
+    path = path[1:]
+  return path
+
+
+def _is_blocked(path: str) -> bool:
+  for prefix in _BLOCKED_PREFIXES:
+    trimmed = prefix.rstrip("/")
+    if path == trimmed or path.startswith(prefix if prefix.endswith("/") else prefix + "/") or path == prefix:
+      return True
+  return False
 
 
 def _step_digest(index: int, action: str) -> str:
@@ -103,10 +122,11 @@ class DecoderHandler(SimpleHTTPRequestHandler):
     self.wfile.write(body)
 
   def do_GET(self) -> None:  # pylint: disable=invalid-name
-    path = urlparse(self.path).path
-    if path.startswith(_BLOCKED_PREFIXES) or path in _BLOCKED_PREFIXES:
+    path = _normalized_path(self.path)
+    if _is_blocked(path):
       self.send_error(404, "Not found")
       return
+    self.path = path
     super().do_GET()
 
   def do_POST(self) -> None:  # pylint: disable=invalid-name
@@ -157,7 +177,6 @@ class DecoderHandler(SimpleHTTPRequestHandler):
         {
             "ok": True,
             "complete": True,
-            "text": payload["watermarkText"],
             "carrier": {
                 "center": payload["center"],
                 "indices": payload["indices"],

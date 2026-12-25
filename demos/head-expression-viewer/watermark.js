@@ -116,7 +116,7 @@ export function embedWatermark(positions, carrierIndices, text) {
   return { positions: next, bitCount: bits.length, maxMove, delta: DELTA };
 }
 
-export function extractWatermark(positions, carrierIndices) {
+function readCarrierBits(positions, carrierIndices) {
   const maxBits = Math.min(carrierIndices.length, (6 + MAX_TEXT_BYTES + 2) * 8);
   const bits = [];
   for (let i = 0; i < maxBits; i += 1) {
@@ -127,9 +127,59 @@ export function extractWatermark(positions, carrierIndices) {
     }
     bits.push(qimExtract(positions[offset], DELTA));
   }
+  return bits;
+}
+
+function toHex(bytes) {
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0"))
+    .join("")
+    .toUpperCase();
+}
+
+export function extractWatermark(positions, carrierIndices) {
+  const bits = readCarrierBits(positions, carrierIndices);
   const bytes = bitsToBytes(bits);
   const text = decodePayload(bytes);
   return { text, bitCount: bytesToBits(encodePayload(text)).length };
+}
+
+export function extractWatermarkDetails(positions, carrierIndices) {
+  const rawBits = readCarrierBits(positions, carrierIndices);
+  const rawBytes = bitsToBytes(rawBits);
+  if (rawBytes.length < 8) {
+    throw new Error("未找到完整水印头");
+  }
+  if (
+    rawBytes[0] !== MAGIC[0] ||
+    rawBytes[1] !== MAGIC[1] ||
+    rawBytes[2] !== MAGIC[2] ||
+    rawBytes[3] !== MAGIC[3]
+  ) {
+    throw new Error("未检测到网格水印");
+  }
+  const version = rawBytes[4];
+  const length = rawBytes[5];
+  const end = 6 + length;
+  if (rawBytes.length < end + 2) {
+    throw new Error("水印数据被截断");
+  }
+  const body = rawBytes.subarray(0, end);
+  const crc = (rawBytes[end] << 8) | rawBytes[end + 1];
+  const crcOk = crc16(body) === crc && version === VERSION;
+  const bytes = rawBytes.subarray(0, end + 2);
+  const bits = rawBits.slice(0, bytes.length * 8);
+  const text = crcOk ? new TextDecoder().decode(rawBytes.subarray(6, end)) : "";
+  return {
+    text,
+    bitCount: bits.length,
+    bits,
+    bytes: Array.from(bytes),
+    magicHex: toHex(rawBytes.subarray(0, 4)),
+    version,
+    length,
+    crcHex: crc.toString(16).toUpperCase().padStart(4, "0"),
+    crcOk,
+  };
 }
 
 export function parseObjVertices(objText) {
