@@ -150,7 +150,7 @@ export function parseObjVertices(objText) {
 
 export function meshToObj(positions, triangleIndices, label) {
   const lines = [
-    "# GNM Head mesh with cranial interior watermark",
+    "# GNM Head mesh",
     `# ${label || "export"}`,
   ];
   for (let i = 0; i < positions.length; i += 3) {

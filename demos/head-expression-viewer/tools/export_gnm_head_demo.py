@@ -13,12 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Export GNM Head meshes whose identity parameters already carry a watermark.
+"""Export GNM Head meshes together with a cranial interior watermark.
 
-The script loads GNM Head through the official NumPy API, writes the watermark
-into identity coefficients, samples semantic expressions on that identity, and
-writes the generated meshes plus an extractor the browser can use to recover
-the text from the mesh itself.
+The script loads GNM Head through the official NumPy API, samples semantic
+expressions with the bundled ExpressionSampler, appends a marked cranial
+carrier, and writes a compact binary mesh plus a JSON manifest. The watermark
+is part of generation, not a later browser step.
 
 Example:
   python tools/export_gnm_head_demo.py \\
@@ -42,20 +42,21 @@ from gnm.shape import gnm_numpy
 from gnm.shape import semantic_sampler
 import numpy as np
 
-from shape_watermark import (  # pylint: disable=g-import-not-at-top
-    FIT_VERTEX_COUNT,
-    IDENTITY_DELTA,
-    choose_fit_vertices,
-    decode_identity,
-    identity_from_text,
-    identity_projector,
-    payload_bits,
-    recover_identity,
+from export_watermark_carriers import (  # pylint: disable=g-import-not-at-top
+    _CENTER,
+    _RADIUS,
+    _inside_outer_shell,
+    _mesh_is_hollow,
+    _outer_triangles,
+    _uv_sphere,
 )
-from watermark_codec import DEFAULT_WATERMARK_TEXT  # pylint: disable=g-import-not-at-top
+from watermark_codec import (  # pylint: disable=g-import-not-at-top
+    DEFAULT_WATERMARK_TEXT,
+    embed_watermark,
+    extract_watermark,
+)
 
 _MAGIC = b"GNMHEAD1"
-_EXTRACTOR_MAGIC = b"SHPWEXT1"
 _DEFAULT_EXPRESSIONS = (
     ("neutral", "中性", None),
     ("happy", "开心", semantic_sampler.Expression.HAPPY),
@@ -66,10 +67,6 @@ _DEFAULT_EXPRESSIONS = (
     ("pucker", "嘟嘴", semantic_sampler.Expression.PUCKER),
     ("squint", "眯眼", semantic_sampler.Expression.SQUINT),
 )
-
-_SAMPLE_SEED = 20261224
-_SAMPLE_COUNT = 24
-_MAX_DELTA = 0.75
 
 
 def _parse_args() -> argparse.Namespace:
@@ -84,12 +81,12 @@ def _parse_args() -> argparse.Namespace:
       "--out-dir",
       type=Path,
       default=Path(__file__).resolve().parents[1] / "assets",
-      help="Directory that receives the generated demo assets.",
+      help="Directory that receives gnm_head_demo.bin and manifest.json.",
   )
   parser.add_argument(
       "--watermark-text",
       default=DEFAULT_WATERMARK_TEXT,
-      help="Text written into GNM identity coefficients during generation.",
+      help="Text baked into the cranial carrier while each head mesh is written.",
   )
   return parser.parse_args()
 
@@ -135,14 +132,24 @@ def _split_triangles(
   return triangles[~cornea_tri], triangles[cornea_tri]
 
 
+_SAMPLE_SEED = 20261224
+_SAMPLE_COUNT = 24
+_MAX_DELTA = 0.75
+
+
 def _sample_expression(
     sampler: semantic_sampler.ExpressionSampler,
     gnm: gnm_numpy.GNM,
     label: semantic_sampler.Expression,
-    reference: np.ndarray,
-    identity: np.ndarray,
+    template: np.ndarray,
 ) -> np.ndarray:
-  """Picks a readable semantic sample on the watermarked identity."""
+  """Picks a readable semantic sample instead of a near-mean latent.
+
+  Class-mean latents (z = 0) are stable, but some labels such as surprise stay
+  visually mild. This draws a fixed bank of samples and keeps the strongest
+  mesh that is still below `_MAX_DELTA`, so the browser demo shows a clear
+  expression change without extreme outliers.
+  """
   one_hot = np.zeros((1, sampler._num_classes), dtype=np.float32)
   one_hot[0, int(label)] = 1.0
   rng = np.random.default_rng(_SAMPLE_SEED + int(label))
@@ -153,8 +160,8 @@ def _sample_expression(
   for _ in range(_SAMPLE_COUNT):
     latent = rng.normal(size=(1, sampler._latent_dim)).astype(np.float32)
     coeffs = sampler._decoder.predict([latent, one_hot])[0]
-    vertices = np.asarray(gnm(identity=identity, expression=coeffs), dtype=np.float32)
-    delta = float(np.linalg.norm(vertices - reference))
+    vertices = np.asarray(gnm(expression=coeffs), dtype=np.float32)
+    delta = float(np.linalg.norm(vertices - template))
     if delta < fallback_delta:
       fallback_delta = delta
       fallback_coeffs = coeffs
@@ -165,6 +172,65 @@ def _sample_expression(
   if chosen is None:
     raise RuntimeError(f"Failed to sample expression {label}.")
   return chosen
+
+
+def _build_marked_carrier(
+    gnm: gnm_numpy.GNM,
+    template: np.ndarray,
+    watermark_text: str,
+) -> tuple[np.ndarray, np.ndarray]:
+  if _mesh_is_hollow(gnm):
+    raise RuntimeError("Unexpected closed mesh; expected a surface head.")
+  carrier_positions, carrier_triangles = _uv_sphere(_CENTER, _RADIUS)
+  outer = _outer_triangles(gnm)
+  skin = _group_mask(gnm, "skin_exterior")
+  vertices = np.asarray(template, dtype=np.float64)
+  if not all(_inside_outer_shell(vertices, outer, point) for point in carrier_positions):
+    raise RuntimeError("Interior carrier left the cranial cavity.")
+  clearance = min(
+      float(np.linalg.norm(vertices[skin] - point, axis=1).min())
+      for point in carrier_positions
+  )
+  if clearance < 0.04:
+    raise RuntimeError(f"Interior carrier is too close to the outer skin: {clearance}")
+
+  base_count = int(gnm.num_vertices)
+  combined = np.zeros((base_count + len(carrier_positions), 3), dtype=np.float32)
+  combined[:base_count] = np.asarray(template, dtype=np.float32)
+  combined[base_count:] = carrier_positions.astype(np.float32)
+  indices = np.arange(base_count, base_count + len(carrier_positions))
+  marked, _ = embed_watermark(combined, indices, watermark_text)
+  return marked[base_count:], np.asarray(carrier_triangles, dtype=np.uint32)
+
+
+def _write_carrier_sidecar(
+    path: Path,
+    gnm: gnm_numpy.GNM,
+    carrier_positions: np.ndarray,
+    carrier_triangles: np.ndarray,
+    watermark_text: str,
+) -> None:
+  base_count = int(gnm.num_vertices)
+  payload = {
+      "region": "cranial_interior",
+      "description": (
+          "Interior sphere generated with the head. The watermark is written "
+          "into this carrier during export, not after the page loads."
+      ),
+      "originalMeshHollow": False,
+      "watermarkBaked": True,
+      "watermarkText": watermark_text,
+      "baseVertexCount": base_count,
+      "vertexCount": base_count + int(carrier_positions.shape[0]),
+      "carrierCount": int(carrier_positions.shape[0]),
+      "center": [float(x) for x in _CENTER],
+      "radius": _RADIUS,
+      "indices": list(range(base_count, base_count + int(carrier_positions.shape[0]))),
+      "positions": [float(x) for x in carrier_positions.reshape(-1)],
+      "triangles": [int(x) for x in carrier_triangles.reshape(-1)],
+  }
+  path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+  print(f"wrote {path}")
 
 
 def _write_binary(
@@ -198,37 +264,6 @@ def _write_binary(
       )
 
 
-def _write_extractor(
-    path: Path,
-    fit_indices: np.ndarray,
-    template: np.ndarray,
-    projector: np.ndarray,
-    expression_deltas: list[np.ndarray],
-    text_bits: int,
-) -> None:
-  with path.open("wb") as handle:
-    handle.write(_EXTRACTOR_MAGIC)
-    handle.write(
-        struct.pack(
-            "<IIIfI",
-            int(fit_indices.size),
-            int(projector.shape[0]),
-            len(expression_deltas),
-            float(IDENTITY_DELTA),
-            int(text_bits),
-        )
-    )
-    handle.write(np.ascontiguousarray(fit_indices, dtype=np.uint32).tobytes())
-    handle.write(
-        np.ascontiguousarray(template[fit_indices], dtype=np.float32).tobytes()
-    )
-    handle.write(np.ascontiguousarray(projector, dtype=np.float32).tobytes())
-    for delta in expression_deltas:
-      handle.write(
-          np.ascontiguousarray(delta[fit_indices], dtype=np.float32).tobytes()
-      )
-
-
 def main() -> None:
   args = _parse_args()
   args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -240,49 +275,40 @@ def main() -> None:
   opaque_triangles, cornea_triangles = _split_triangles(gnm)
   colors = _vertex_colors(gnm)
   template = np.asarray(gnm.template_vertex_positions, dtype=np.float32)
-  identity = identity_from_text(int(gnm.identity_dim), args.watermark_text)
-  watermarked_neutral = np.asarray(gnm(identity=identity), dtype=np.float32)
-  displacement = np.linalg.norm(watermarked_neutral - template, axis=1)
-
-  fit_indices = choose_fit_vertices(int(gnm.num_vertices), FIT_VERTEX_COUNT)
-  projector = identity_projector(np.asarray(gnm.vertex_identity_basis), fit_indices)
-  text_bits = len(payload_bits(args.watermark_text))
+  carrier_positions, carrier_triangles = _build_marked_carrier(
+      gnm, template, args.watermark_text
+  )
+  carrier_colors = np.tile(
+      np.array([[28, 18, 18]], dtype=np.uint8), (carrier_positions.shape[0], 1)
+  )
+  colors = np.concatenate([colors, carrier_colors], axis=0)
+  opaque_triangles = np.concatenate(
+      [opaque_triangles, carrier_triangles + gnm.num_vertices], axis=0
+  )
 
   expressions = []
   vertices_per_expression: list[np.ndarray] = []
-  expression_deltas: list[np.ndarray] = []
-  zero_identity = np.zeros((gnm.identity_dim,), dtype=np.float32)
   for key, label_zh, expression in _DEFAULT_EXPRESSIONS:
     if expression is None:
+      vertices = template
       coeffs = np.zeros((gnm.expression_dim,), dtype=np.float32)
     else:
-      coeffs = _sample_expression(
-          sampler, gnm, expression, watermarked_neutral, identity
-      )
-    base_expr = np.asarray(
-        gnm(identity=zero_identity, expression=coeffs), dtype=np.float32
+      coeffs = _sample_expression(sampler, gnm, expression, template)
+      vertices = np.asarray(gnm(expression=coeffs), dtype=np.float32)
+    combined = np.concatenate([vertices, carrier_positions], axis=0)
+    recovered = extract_watermark(
+        combined,
+        np.arange(gnm.num_vertices, gnm.num_vertices + len(carrier_positions)),
     )
-    vertices = np.asarray(
-        gnm(identity=identity, expression=coeffs), dtype=np.float32
-    )
-    recovered_identity = recover_identity(
-        vertices,
-        template,
-        fit_indices,
-        projector,
-        expression_delta=base_expr - template,
-    )
-    recovered = decode_identity(recovered_identity, text_bits)
     if recovered != args.watermark_text:
-      raise RuntimeError(f"{key} mesh did not keep the identity watermark.")
-    delta = float(np.linalg.norm(vertices - watermarked_neutral))
+      raise RuntimeError(f"{key} mesh lost the generated watermark.")
+    delta = float(np.linalg.norm(vertices - template))
     expressions.append({
         "id": key,
         "label": label_zh,
         "deltaFromNeutral": round(delta, 6),
     })
-    vertices_per_expression.append(vertices)
-    expression_deltas.append(base_expr - template)
+    vertices_per_expression.append(combined)
     print(f"{key:12s} delta={delta:.4f} watermark={recovered}")
 
   binary_path = args.out_dir / "gnm_head_demo.bin"
@@ -293,49 +319,33 @@ def main() -> None:
       colors,
       vertices_per_expression,
   )
-  extractor_path = args.out_dir / "shape_watermark_extractor.bin"
-  _write_extractor(
-      extractor_path,
-      fit_indices,
-      template,
-      projector,
-      expression_deltas,
-      text_bits,
+  _write_carrier_sidecar(
+      args.out_dir / "watermark_carriers.json",
+      gnm,
+      carrier_positions,
+      carrier_triangles,
+      args.watermark_text,
   )
 
-  marked = [
-      {
-          "index": int(index),
-          "name": str(np.asarray(gnm.identity_names)[index]),
-          "value": float(identity[index]),
-      }
-      for index in range(text_bits)
-      if identity[index] != 0
-  ]
-  bbox_min = watermarked_neutral.min(axis=0)
-  bbox_max = watermarked_neutral.max(axis=0)
+  bbox_min = template.min(axis=0)
+  bbox_max = template.max(axis=0)
   manifest = {
       "model": "GNM Head",
       "version": "4.0",
       "variant": "head",
-      "vertexCount": int(gnm.num_vertices),
+      "baseVertexCount": int(gnm.num_vertices),
+      "vertexCount": int(colors.shape[0]),
       "opaqueTriangleCount": int(opaque_triangles.shape[0]),
       "corneaTriangleCount": int(cornea_triangles.shape[0]),
-      "identity": "watermarked GNM identity coefficients",
+      "identity": "template (zeros)",
       "expressionSource": (
           "semantic_sampler.ExpressionSampler samples with a fixed seed; "
           "the strongest mesh under a delta cap is kept for each label"
       ),
-      "watermarkKind": "identity_parameters",
+      "watermarkBaked": True,
       "watermarkText": args.watermark_text,
-      "watermarkIdentityDelta": IDENTITY_DELTA,
-      "watermarkIdentityCount": text_bits,
-      "watermarkMaxDisplacement": float(displacement.max()),
-      "watermarkMeanDisplacement": float(displacement.mean()),
-      "watermarkedIdentity": [float(x) for x in identity],
-      "watermarkedIdentityNonzero": marked,
-      "extractor": extractor_path.name,
-      "binary": binary_path.name,
+      "watermarkRegion": "cranial_interior",
+      "binary": "gnm_head_demo.bin",
       "bboxMin": [float(x) for x in bbox_min],
       "bboxMax": [float(x) for x in bbox_max],
       "lookAt": [0.0, 0.27, 0.07],
@@ -347,27 +357,8 @@ def main() -> None:
       json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
       encoding="utf-8",
   )
-  sidecar = {
-      "kind": "identity_parameters",
-      "text": args.watermark_text,
-      "identityDelta": IDENTITY_DELTA,
-      "parameterNames": [item["name"] for item in marked],
-      "maxDisplacement": float(displacement.max()),
-      "meanDisplacement": float(displacement.mean()),
-  }
-  sidecar_path = args.out_dir / "shape_watermark.json"
-  sidecar_path.write_text(
-      json.dumps(sidecar, ensure_ascii=False, indent=2) + "\n",
-      encoding="utf-8",
-  )
-  print(
-      f"identity watermark max_disp={displacement.max():.5f} "
-      f"mean_disp={displacement.mean():.5f}"
-  )
   print(f"wrote {binary_path} ({binary_path.stat().st_size} bytes)")
-  print(f"wrote {extractor_path} ({extractor_path.stat().st_size} bytes)")
   print(f"wrote {manifest_path}")
-  print(f"wrote {sidecar_path}")
 
 
 if __name__ == "__main__":
