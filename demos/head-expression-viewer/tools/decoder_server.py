@@ -41,7 +41,12 @@ _STEP_DIGESTS = (
     "c4803ecf172a7e0aedcba19ec4dd1e78069b093c6f7027ed51b013fdc6b8ac62",
 )
 _SESSIONS: dict[str, list[str]] = {}
-_BLOCKED_PREFIXES = ("/sealed/", "/tools/", "/assets/watermark_carriers.json")
+_BLOCKED_PREFIXES = (
+    "/sealed/",
+    "/tools/",
+    "/assets/watermark_carriers.json",
+    "/assets/shape_watermark.json",
+)
 
 
 def _step_digest(index: int, action: str) -> str:

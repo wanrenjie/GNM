@@ -48,7 +48,9 @@ GNM Head 是表面网格：有外皮、眼球、牙齿和口腔，但没有封�
 4. 生成每个表情网格时，同时追加已写入水印的颅内载体。
 5. 角膜三角面单独拆出，便于半透明渲染。
 
-完整模型权重约 52 MB，托管在 Hugging Face / Kaggle，**没有**提交进本仓库。演示只附带查看所需的派生网格。颅腔内水印载体在 `assets/watermark_carriers.json`。
+完整模型权重约 52 MB，托管在 Hugging Face / Kaggle，**没有**提交进本仓库。演示只附带查看所需的派生网格。公开网格不含颅内载体。载体在加密的 `sealed/cranial_payload.json` 里，只有约定动作校验通过后才由解码服务器释放。
+
+仓库仍保留身份参数水印的生成与提取代码：`tools/shape_watermark.py`、`tools/export_shape_watermark_demo.py`、`shape_extract.js`，以及 `assets/shape_watermark.json` 和 `assets/shape_watermark_extractor.bin`。当前页面流程以约定动作打开颅腔为准。页面载入后不会立刻从身份参数读出水印，公开演示网格也不是身份参数水印网格。
 
 ## 重新生成
 
@@ -59,9 +61,19 @@ pip install -e .
 python demos/head-expression-viewer/tools/export_gnm_head_demo.py \
     --model /path/to/gnm_head.npz \
     --watermark-text GNM-WM-01
+python demos/head-expression-viewer/tools/pack_protected_head.py \
+    --model /path/to/gnm_head.npz
 ```
 
-若省略 `--model`，脚本会按官方接口从 CDN 下载 GNM Head v4。该命令会同时写出带水印的头部网格和载体清单。
+若省略 `--model`，脚本会按官方接口从 CDN 下载 GNM Head v4。导出命令会写出颅内载体网格。打包命令把公开网格换成带保护层、不含载体的网格。已有加密载体时，打包不会把明文载体写回 `sealed/`。
+
+身份参数水印可以单独生成到另一个目录，不会覆盖当前演示网格：
+
+```bash
+python demos/head-expression-viewer/tools/export_shape_watermark_demo.py \
+    --model /path/to/gnm_head.npz \
+    --out-dir /tmp/gnm-shape-watermark
+```
 
 ## 限制
 
